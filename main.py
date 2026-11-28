@@ -47,7 +47,12 @@ def graph_path() -> str:
 
 class Agent:
     def __init__(self, username, password):
-        self.assistant = Assistant(load_graph(graph_path(), logger), logger)
+        graph_file = graph_path()
+        self.assistant = Assistant(
+            load_graph(graph_file, logger),
+            logger,
+            data_dir=os.path.dirname(graph_file),
+        )
 
         self.speakeasy = Speakeasy(
             host=HOST,
@@ -65,7 +70,7 @@ class Agent:
 
     def on_new_message(self, message: str, room: Chatroom):
         try:
-            room.post_messages(self.assistant.answer(message))
+            room.post_messages(self.assistant.answer(message, conversation_id=room.room_id))
         except Exception:
             logger.exception(f"Room: [{room.room_id}], Reply Failed")
 

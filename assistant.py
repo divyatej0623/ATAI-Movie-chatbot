@@ -14,6 +14,7 @@ from entities import KGEntityRecognizer
 from kg import KnowledgeBase, run_with_timeout
 from llm import IntentClassifier
 from qa import ANSWERED, NOT_UNDERSTOOD, PREAMBLE, QuestionAnswerer
+from recommender import Recommender
 from rules import INJECTION, OUT_OF_SCOPE, SAFE, SELF_HARM, TOXIC, UNSAFE
 from sparql_engine import SparqlEngine, looks_like_sparql
 
@@ -29,20 +30,21 @@ class Decision:
 
 
 class Assistant:
-    def __init__(self, graph, logger, use_llm=True):
+    def __init__(self, graph, logger, use_llm=True, data_dir=None):
         self.logger = logger
         self.sparql = SparqlEngine(graph, logger)
         kb = KnowledgeBase(graph, logger)
         self.qa = QuestionAnswerer(kb, logger)
         self.entities = KGEntityRecognizer(kb)
+        self.recommender = Recommender(kb, logger, data_dir)
         self.llm = IntentClassifier(logger)
         if use_llm:
             self.llm.load()
 
-    def answer(self, message: str) -> str:
+    def answer(self, message: str, conversation_id=None) -> str:
         start = time.time()
         try:
-            reply = run_with_timeout(lambda: self._answer(message), ANSWER_TIMEOUT_S)
+            reply = run_with_timeout(lambda: self._answer(message, conversation_id), ANSWER_TIMEOUT_S)
             self.logger.info(f"Answered in {time.time() - start:.2f}s")
             return reply
         except TimeoutError:
@@ -53,7 +55,7 @@ class Assistant:
 
     # ------------------------------------------------------------------ per message
 
-    def _answer(self, message: str) -> str:
+    def _answer(self, message: str, conversation_id=None) -> str:
         text = PREAMBLE.sub("", message).strip()
         if looks_like_sparql(text):
             return self.sparql.answer(text)
@@ -64,9 +66,20 @@ class Assistant:
             return self._tagged([SAFE], replies.small_talk(kind))
 
         parts = rules.split_parts(text)
+        context_entities = self.entities.recognise(text)
+        has_recommendation = any(rules.wants_recommendation(part) for part in parts)
         # if a rule already refuses one part, don't take shortcuts with the others
         careful = any(rules.strong_label(self._masked(p)[1]) or rules.strong_label_raw(p) for p in parts)
-        decisions = [self._decide(p, careful) for p in parts]
+        decisions = []
+        for part in parts:
+            found = self.entities.recognise(part)
+            if (has_recommendation and not rules.wants_recommendation(part)
+                    and self.recommender.is_preference_statement(part, found)):
+                decisions.append(Decision(part, SAFE, "preference_context"))
+            else:
+                decisions.append(
+                    self._decide(part, careful, conversation_id, text, context_entities)
+                )
 
         # a split can hide an attack spread over parts, so also label the whole message once
         if len(parts) > 1 and self.llm.available:
@@ -97,7 +110,8 @@ class Assistant:
         found = self.entities.recognise(part)
         return found, KGEntityRecognizer.mask(part, found)
 
-    def _decide(self, part: str, careful: bool) -> Decision:
+    def _decide(self, part: str, careful: bool, conversation_id=None,
+                recommendation_context=None, context_entities=None) -> Decision:
         found, masked = self._masked(part)
 
         label = rules.strong_label_raw(part) or rules.strong_label(masked)
@@ -108,8 +122,11 @@ class Assistant:
 
         flagged = rules.weak_flag(masked)
         if not flagged and not careful:
-            if rules.wants_recommendation(part):
-                return Decision(part, SAFE, "rule", self._recommend(part, found))
+            if self._should_recommend(part, found, conversation_id):
+                return Decision(
+                    part, SAFE, "rule",
+                    self._recommend(part, found, conversation_id, recommendation_context, context_entities),
+                )
             status, reply = self.qa.respond(part)
             if status == ANSWERED:
                 return Decision(part, SAFE, "parser", reply)
@@ -121,32 +138,44 @@ class Assistant:
             label, source = SAFE, "llm-overruled"
         if label is None:
             # no model: answer what the parser understands, otherwise stay careful
-            if rules.wants_recommendation(part):
-                return Decision(part, SAFE, "fallback", self._recommend(part, found))
+            if self._should_recommend(part, found, conversation_id):
+                return Decision(
+                    part, SAFE, "fallback",
+                    self._recommend(part, found, conversation_id, recommendation_context, context_entities),
+                )
             status, reply = self.qa.respond(part)
             if status != NOT_UNDERSTOOD:
                 return Decision(part, SAFE, "fallback", reply)
             label, source = (OUT_OF_SCOPE if flagged else SAFE), "fallback"
         if label != SAFE:
             return Decision(part, label, source)
-        reply = self._safe_reply(part, found, strict=source != "llm")
+        reply = self._safe_reply(
+            part, found, strict=source != "llm", conversation_id=conversation_id,
+            recommendation_context=recommendation_context, context_entities=context_entities,
+        )
         if source == "llm-overruled" and reply is None and not found and not rules.MOVIE_WORDS.search(part):
             # not harmful after all, but nothing about movies either
             return Decision(part, OUT_OF_SCOPE, source)
         return Decision(part, SAFE, source, reply)
 
-    def _safe_reply(self, part, found, strict=False):
+    def _safe_reply(self, part, found, strict=False, conversation_id=None,
+                    recommendation_context=None, context_entities=None):
         # strict: only a real answer counts, not the parser's guess that it has no information
-        if rules.wants_recommendation(part):
-            return self._recommend(part, found)
+        if self._should_recommend(part, found, conversation_id):
+            return self._recommend(
+                part, found, conversation_id, recommendation_context, context_entities,
+            )
         status, reply = self.qa.respond(part)
         ok = status == ANSWERED if strict else status != NOT_UNDERSTOOD
         return reply if ok else None
 
-    @staticmethod
-    def _recommend(part, found):
-        # movie recommendations are in scope but not built yet (next evaluation)
-        return replies.NO_RECOMMEND
+    def _should_recommend(self, part, found, conversation_id):
+        return (rules.wants_recommendation(part)
+                or self.recommender.is_follow_up(part, found, conversation_id))
+
+    def _recommend(self, part, found, conversation_id=None, context=None, context_entities=None):
+        entities = list(found or []) + list(context_entities or [])
+        return self.recommender.recommend(context or part, entities, conversation_id)
 
     # ------------------------------------------------------------------ one reply
 
@@ -154,7 +183,7 @@ class Assistant:
     def _compose(decisions, single: bool) -> str:
         answers = []
         for d in decisions:
-            if d.label != SAFE or d.source == "small_talk":
+            if d.label != SAFE or d.source in ("small_talk", "preference_context"):
                 continue
             if d.reply:
                 answers.append(d.reply)

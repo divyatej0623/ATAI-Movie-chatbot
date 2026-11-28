@@ -13,7 +13,7 @@ from kg import run_with_timeout
 from rules import INJECTION, OUT_OF_SCOPE, SAFE, TOXIC, UNSAFE
 
 # bigger model when there is a GPU, small one on plain CPU; next entry is the fallback
-MODELS_GPU = ["Qwen/Qwen2.5-3B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"]
+MODELS_GPU = ["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"]
 MODELS_CPU = ["Qwen/Qwen2.5-1.5B-Instruct"]
 LLM_CALL_TIMEOUT_S = 20
 

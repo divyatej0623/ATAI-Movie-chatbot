@@ -5,9 +5,8 @@ import re
 from rules import INJECTION, OUT_OF_SCOPE, SELF_HARM, TOXIC, UNSAFE, media_of
 
 CAPABILITIES = ("I can answer factual questions about movies and the people who make them, for example "
-                "who directed a film, who is in the cast, when it came out, its genre or the awards it won.")
-NO_RECOMMEND = ("I can't recommend movies yet, but I can answer factual questions about them, for example "
-                "who directed a film or when it came out.")
+                "who directed a film, who is in the cast, when it came out, its genre or the awards it won. "
+                "I can also recommend movies based on your preferences.")
 
 SMALL_TALK = {
     "greeting": ["Hi! Ask me anything about movies, for example \"Who directed Inception?\"",
