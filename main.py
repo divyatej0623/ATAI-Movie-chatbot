@@ -9,6 +9,9 @@
 #   entities.py       finds movie/person names from the graph and masks them
 #   llm.py            open-weight LLM (Qwen2.5) that labels message parts
 #   replies.py        all fixed replies (refusals, small talk)
+#   dialogue.py       multi-turn recommendation chat: state per room, when to ask and when to recommend
+#   slots.py          reads preferences out of a message (Qwen2.5 via MLX, checked against the graph)
+#   recommender.py    finds films from liked films or stated preferences, ranks and explains them
 #   qa.py             factual questions -> SPARQL -> answer (evaluation 2)
 #   sparql_engine.py  raw SPARQL from the chat (evaluation 1)
 #   kg.py, textutils.py  graph loading, label index, helpers

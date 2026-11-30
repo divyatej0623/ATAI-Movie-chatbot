@@ -1,472 +1,519 @@
-"""Content-based movie recommendations over the Wikidata graph and ratings data."""
+"""Content-based movie recommendations over the knowledge graph.
+
+Two ways in, one engine:
+- liked films: find the attributes they share (rare ones count more) and look for other films with them;
+- stated preferences: genres, people, country, period, studio, awards, used as filters.
+Candidates are ranked by how well they match, then by popularity and rating from the ratings files.
+"""
 import csv
 import math
 import os
 import re
-import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
+from rapidfuzz import fuzz, process
 from rdflib import URIRef
+from rdflib.namespace import RDFS
 
-from kg import WDT
-from textutils import key_of, normalize
+from kg import DDIS_RATING, WDT
+from textutils import join_and, key_of
 
+ENTITY = "http://www.wikidata.org/entity/"
+P31 = URIRef(WDT + "P31")
+P179 = URIRef(WDT + "P179")
+P577 = URIRef(WDT + "P577")
+
+# feature -> (predicates, weight); the weight says how much a shared value tells about taste
 FEATURES = {
-    "genre": ("P136", 0.50),
-    "director": ("P57", 0.20),
-    "cast": ("P161", 0.18),
-    "country": ("P495", 0.12),
+    "director": (["P57"], 1.0),
+    "writer": (["P58"], 0.8),
+    "costume": (["P2515"], 0.9),
+    "series": (["P179"], 1.0),
+    "composer": (["P86"], 0.5),
+    "cast": (["P161"], 0.45),
+    "photography": (["P344"], 0.4),
+    "editor": (["P1040"], 0.3),
+    "producer": (["P162"], 0.35),
+    "studio": (["P272"], 0.4),
+    "characters": (["P674"], 0.5),
+    "genre": (["P136", "P31"], 0.7),
+    "country": (["P495"], 0.45),
+    "language": (["P364"], 0.25),
+    "award": (["P166", "P1411"], 0.6),
+    "decade": ([], 0.6),
 }
-YEAR_PREDICATE = URIRef(WDT + "P577")
-YEAR_RX = re.compile(r"\b((?:18|19|20)\d{2})\b")
-DECADE_RX = re.compile(r"\b(?:(?:in|from|during|before|after)\s+)?(?:the\s+)?((?:18|19|20)\d)0s\b", re.I)
-YEAR_RANGE_RX = re.compile(r"\b(?:between|from)\s+((?:18|19|20)\d{2})\s+(?:and|to|through)\s+((?:18|19|20)\d{2})\b", re.I)
-YEAR_BOUND_RX = re.compile(r"\b(before|earlier than|after|later than|since|from|in|during|released in)\s+(?:the\s+year\s+)?((?:18|19|20)\d{2})\b", re.I)
-NEGATIVE_RX = re.compile(
-    r"\b(?:not|no|without|avoid|avoiding|exclude|excluding|except|dislike|hate|"
-    r"don t want|do not want|don t like|do not like|never)\b",
-    re.I,
-)
-LIKED_FILM_RX = re.compile(r"\b(like|liked|love|loved|enjoy|enjoyed|favorite|favourite|similar to)\b", re.I)
-SEEN_FILM_RX = re.compile(r"\b(watched|seen|saw|already watched|already seen|have seen)\b", re.I)
+PEOPLE = ("director", "writer", "cast", "composer", "costume", "photography", "editor", "producer")
+ROLE_WORDS = {"director": "directed by", "writer": "written by", "cast": "starring", "composer": "music by",
+              "costume": "costumes by", "photography": "shot by", "editor": "edited by",
+              "producer": "produced by"}
+FILM_TYPE = URIRef(ENTITY + "Q11424")
+GENERIC_TYPES = {ENTITY + "Q11424"}   # "film" itself says nothing about taste
 
-FEATURE_NAMES = {
-    "genre": "genre",
-    "director": "director",
-    "cast": "actor",
-    "country": "country of origin",
+GENRE_ALIASES = {
+    "cartoon": "animated", "cartoons": "animated", "animation": "animated", "animated movie": "animated",
+    "sci fi": "science fiction", "scifi": "science fiction", "romcom": "romantic comedy",
+    "rom com": "romantic comedy", "romantic": "romance", "scary": "horror", "funny": "comedy",
+    "kids": "children s", "children": "children s", "family": "family", "documentaries": "documentary",
+    "musicals": "musical", "superhero": "superhero", "war": "war", "biopic": "biographical",
+    "detective": "detective", "noir": "film noir", "cowboy": "western",
 }
-RELAX_PRIORITY = {"country": 1, "cast": 2, "director": 3, "genre": 5}
+DEMONYMS = {
+    "american": "united states", "us": "united states", "usa": "united states", "america": "united states",
+    "british": "united kingdom", "uk": "united kingdom", "english": "united kingdom", "england": "united kingdom",
+    "french": "france", "german": "germany", "italian": "italy", "spanish": "spain", "japanese": "japan",
+    "korean": "south korea", "korea": "south korea", "chinese": "people s republic of china",
+    "china": "people s republic of china", "indian": "india", "swedish": "sweden", "danish": "denmark",
+    "norwegian": "norway", "mexican": "mexico", "canadian": "canada", "australian": "australia",
+    "russian": "russia", "soviet": "soviet union", "polish": "poland", "irish": "ireland", "swiss": "switzerland",
+    "belgian": "belgium", "dutch": "netherlands", "brazilian": "brazil", "argentinian": "argentina",
+    "austrian": "austria", "finnish": "finland", "greek": "greece", "turkish": "turkey", "iranian": "iran",
+    "hong konger": "hong kong", "taiwanese": "taiwan", "thai": "thailand", "czech": "czech republic",
+    "hungarian": "hungary", "portuguese": "portugal", "new zealander": "new zealand",
+}
 
 
 @dataclass
 class Film:
-    qid: str
+    uri: str
     title: str
-    attrs: dict = field(default_factory=dict)
     year: int = None
-    rating: float = None
-    popularity: int = 0
+    attrs: dict = field(default_factory=lambda: defaultdict(set))
+    rating: float = None      # 0-5 from item_ratings.csv (or the users' mean)
+    votes: int = 0            # how many users rated it
 
 
 @dataclass
-class Profile:
-    preferences: dict = field(default_factory=lambda: defaultdict(set))
-    avoided: dict = field(default_factory=lambda: defaultdict(set))
-    required: dict = field(default_factory=lambda: defaultdict(set))
-    excluded: set = field(default_factory=set)
-    year_min: int = None
-    year_max: int = None
+class Prefs:
+    liked: list = field(default_factory=list)       # film uris, in the order given
+    disliked: set = field(default_factory=set)
+    seen: set = field(default_factory=set)
+    shown: set = field(default_factory=set)         # already recommended in this conversation
+    genres: set = field(default_factory=set)        # genre keys (see Recommender.genre_values)
+    not_genres: set = field(default_factory=set)
+    people: set = field(default_factory=set)        # person uris, any role
+    not_people: set = field(default_factory=set)
+    countries: set = field(default_factory=set)     # country uris
+    studios: set = field(default_factory=set)       # studio uris
+    year_from: int = None
+    year_to: int = None
+    award: bool = False
+
+    def empty(self):
+        return not (self.liked or self.genres or self.people or self.countries or self.studios
+                    or self.year_from or self.year_to or self.award)
+
+
+@dataclass
+class Result:
+    picks: list            # [(Film, reason)]
+    shared: list           # [(feature, value, weight)] what the liked films have in common
+    dropped: list          # preferences we had to leave out to find anything
+    total: int             # how many films matched
 
 
 class Recommender:
     def __init__(self, kb, logger, data_dir=None):
         self.kb = kb
+        self.g = kb.g
         self.logger = logger
         self.data_dir = data_dir or os.path.join(os.path.dirname(__file__), "dataset")
-        self.profiles = {}
-        self._profile_lock = threading.RLock()
         self.films = {}
-        self.value_labels = {name: {} for name in FEATURES}
-        self._matcher = {}
-        self._build_film_index()
+        self.index = defaultdict(lambda: defaultdict(set))    # feature -> value -> film uris
+        self._index_films()
         self._load_ratings()
-        self._build_matcher()
-        self._build_idf()
+        self._build_lexicons()
+        self.idf = {f: {v: math.log(len(self.films) / len(us)) for v, us in vals.items()}
+                    for f, vals in self.index.items()}
+        logger.info(f"Recommender: {len(self.films)} films indexed")
 
-    def _build_film_index(self):
-        graph = self.kb.g
-        film_ids = {str(film) for film in self.kb.films}
-        attrs = {qid: {name: set() for name in FEATURES} for qid in film_ids}
-        years = {}
+    # ------------------------------------------------------------------ indexes
 
-        for name, (pid, _) in FEATURES.items():
-            predicate = URIRef(WDT + pid)
-            for subject, value in graph.subject_objects(predicate):
-                qid = str(subject)
-                if qid not in film_ids:
-                    continue
-                label = str(self.kb.label.get(value, value)).strip()
-                key = key_of(label)
-                if key:
-                    attrs[qid][name].add(key)
-                    self.value_labels[name].setdefault(key, label)
+    def label(self, uri):
+        return self.kb.label.get(URIRef(uri)) if not isinstance(uri, URIRef) else self.kb.label.get(uri)
 
-        for subject, value in graph.subject_objects(YEAR_PREDICATE):
-            qid = str(subject)
-            if qid not in film_ids:
+    def _is_film(self, s):
+        types = {str(t) for t in self.g.objects(s, P31)}
+        if ENTITY + "Q11424" in types:
+            return True
+        # animated, short and documentary films are often typed only that way
+        return any((self.kb.label.get(URIRef(t)) or "").endswith(" film") for t in types)
+
+    def _index_films(self):
+        candidates = set(self.kb.films)
+        for t in {o for _, o in self.g.subject_objects(P31)}:
+            if (self.kb.label.get(t) or "").endswith(" film"):
+                candidates.update(self.g.subjects(P31, t))
+        for s in candidates:
+            uri = str(s)
+            title = self.kb.label.get(s)
+            # unlabelled films and the synthetic test entries (very long ids) can't be recommended sensibly
+            if not title or len(uri.rsplit("Q", 1)[-1]) > 10:
                 continue
-            match = YEAR_RX.search(str(value))
-            if match:
-                years[qid] = int(match.group(1))
-
-        for qid in film_ids:
-            title = self.kb.label.get(URIRef(qid), qid.rsplit("/", 1)[-1])
-            self.films[qid] = Film(qid, title, attrs[qid], years.get(qid))
-        self.logger.info("Indexed recommendation attributes for %d films", len(self.films))
+            film = Film(uri, title)
+            for date in self.g.objects(s, P577):
+                m = re.match(r"(\d{4})", str(date))
+                if m:
+                    film.year = min(film.year or 9999, int(m.group(1)))
+            self.films[uri] = film
+        for feature, (pids, _) in FEATURES.items():
+            for pid in pids:
+                for s, o in self.g.subject_objects(URIRef(WDT + pid)):
+                    film = self.films.get(str(s))
+                    if film is None or str(o) in GENERIC_TYPES:
+                        continue
+                    film.attrs[feature].add(str(o))
+                    self.index[feature][str(o)].add(film.uri)
+        for film in self.films.values():
+            if film.year:
+                decade = f"{film.year // 10 * 10}s"
+                film.attrs["decade"].add(decade)
+                self.index["decade"][decade].add(film.uri)
 
     def _load_ratings(self):
-        item_path = os.path.join(self.data_dir, "item_ratings.csv")
-        user_path = os.path.join(self.data_dir, "user_ratings.csv")
-        item_ratings = {}
-        if os.path.exists(item_path):
-            with open(item_path, encoding="utf-8", newline="") as source:
-                for row in csv.DictReader(source):
+        totals, counts = Counter(), Counter()
+        path = os.path.join(self.data_dir, "user_ratings.csv")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
                     try:
-                        item_ratings[row["item_id"]] = float(row["rating"])
+                        totals[row["item_id"]] += float(row["rating"])
+                        counts[row["item_id"]] += 1
                     except (KeyError, TypeError, ValueError):
-                        self.logger.warning("Skipping invalid item rating row: %r", row)
-        else:
-            self.logger.warning("No item ratings file at %s", item_path)
-
-        rating_totals = Counter()
-        rating_counts = Counter()
-        if os.path.exists(user_path):
-            with open(user_path, encoding="utf-8", newline="") as source:
-                for row in csv.DictReader(source):
+                        continue
+        items = {}
+        path = os.path.join(self.data_dir, "item_ratings.csv")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
                     try:
-                        qid = row["item_id"]
-                        rating_totals[qid] += float(row["rating"])
-                        rating_counts[qid] += 1
+                        items[row["item_id"]] = float(row["rating"])
                     except (KeyError, TypeError, ValueError):
-                        self.logger.warning("Skipping invalid user rating row: %r", row)
-        else:
-            self.logger.warning("No user ratings file at %s", user_path)
+                        continue
+        for uri, film in self.films.items():
+            film.votes = counts[uri]
+            film.rating = items.get(uri, totals[uri] / counts[uri] if counts[uri] else None)
 
-        for qid, film in self.films.items():
-            count = rating_counts[qid]
-            film.popularity = count
-            film.rating = item_ratings.get(
-                qid, rating_totals[qid] / count if count else None
-            )
-        self.logger.info(
-            "Loaded ratings for %d films and popularity counts for %d films",
-            len(item_ratings), len(rating_counts),
-        )
+    def _build_lexicons(self):
+        # genre words -> genre/type values, grouped so "western" covers "Western" and "Western film"
+        self.genre_values = defaultdict(set)
+        for value in self.index["genre"]:
+            name = self.label(value)
+            if not name:
+                continue
+            key = key_of(name)
+            self.genre_values[key].add(value)
+            if key.endswith(" film"):
+                self.genre_values[key[:-5]].add(value)
+        self.countries = defaultdict(set)
+        for value in self.index["country"]:
+            if self.label(value):
+                self.countries[key_of(self.label(value))].add(value)
+        self.studio_labels = {v: key_of(self.label(v)) for v in self.index["studio"] if self.label(v)}
+        # people who worked on films, by name
+        self.people = defaultdict(set)
+        self.surnames = defaultdict(set)
+        for feature in PEOPLE:
+            for value in self.index[feature]:
+                name = self.label(value)
+                if name:
+                    key = key_of(name)
+                    self.people[key].add(value)
+                    self.surnames[key.split()[-1]].add(value)
+        self.people_keys = list(self.people)
+        self.title_keys = defaultdict(list)
+        for film in self.films.values():
+            self.title_keys[key_of(film.title)].append(film.uri)
+        self.title_list = list(self.title_keys)
 
-    def _build_matcher(self):
-        aliases = {
-            "genre": {
-                "science fiction": ("sci fi", "sci-fi", "scifi"),
-                "science fiction film": ("sci fi", "sci-fi", "scifi"),
-            },
-        }
-        for feature, labels in self.value_labels.items():
-            for key, label in labels.items():
-                options = {key}
-                if feature == "genre" and key.endswith(" film"):
-                    options.add(key[:-5])
-                options.update(aliases.get(feature, {}).get(key, ()))
-                for option in options:
-                    if len(option) >= 3:
-                        node = self._matcher
-                        for token in option.split():
-                            node = node.setdefault(token, {})
-                        node.setdefault(None, []).append((feature, key, label))
+    # ------------------------------------------------------------------ resolving names
 
-    def _build_idf(self):
-        total = max(len(self.films), 1)
-        self.idf = {}
-        for feature in FEATURES:
-            counts = Counter(value for film in self.films.values() for value in film.attrs[feature])
-            self.idf[feature] = {
-                value: math.log((total + 1) / (count + 1)) + 1
-                for value, count in counts.items()
-            }
+    def credits(self, person):
+        return sum(len(self.index[f].get(person, ())) for f in PEOPLE)
 
-    def has_profile(self, conversation_id):
-        with self._profile_lock:
-            return conversation_id in self.profiles
+    def resolve_person(self, name):
+        key = key_of(name)
+        if not key:
+            return None
+        found = self.people.get(key) or (self.surnames.get(key) if " " not in key else None)
+        if not found:
+            hit = process.extractOne(key, self.people_keys, scorer=fuzz.ratio, score_cutoff=88)
+            found = self.people.get(hit[0]) if hit else None
+        return max(found, key=self.credits) if found else None
 
-    def is_follow_up(self, text, entities, conversation_id):
-        with self._profile_lock:
-            if conversation_id not in self.profiles:
+    def is_person(self, name):
+        key = key_of(name)
+        return bool(self.people.get(key)) and not self.title_keys.get(key)
+
+    def resolve_genre(self, word):
+        key = re.sub(r"\s+(movies?|films?|ones?)$", "", key_of(word))
+        key = GENRE_ALIASES.get(key, key)
+        for k in (key, key + " film", re.sub(r"s$", "", key), GENRE_ALIASES.get(re.sub(r"s$", "", key), "")):
+            if not k:
+                continue
+            if k in self.genre_values:
+                return k if not k.endswith(" film") or k[:-5] not in self.genre_values else k[:-5]
+        return None
+
+    def resolve_country(self, word):
+        key = key_of(word)
+        key = DEMONYMS.get(key, key)
+        return self.countries.get(key, set())
+
+    def resolve_studio(self, word):
+        key = key_of(word)
+        if len(key) < 3:
+            return set()
+        return {v for v, lab in self.studio_labels.items() if re.search(rf"\b{re.escape(key)}\b", lab)}
+
+    def resolve_title(self, title, context=()):
+        """One film for a title. Several films share some titles; the one closest to the other liked films
+        wins, then the most popular. A film series stands for its first film."""
+        key = key_of(title)
+        uris = list(self.title_keys.get(key, []))
+        if not uris:
+            for entity in self.kb.by_key.get(key, []):
+                members = [str(s) for s in self.g.subjects(P179, entity) if str(s) in self.films]
+                if members:
+                    uris = [min(members, key=lambda u: self.films[u].year or 9999)]
+                    break
+        if not uris:
+            starts = [u for k in self.kb.title_keys(key) for u in self.title_keys.get(k, [])]
+            uris = starts
+        if not uris:
+            hit = process.extractOne(key, self.title_list, scorer=fuzz.ratio, score_cutoff=90)
+            uris = self.title_keys.get(hit[0], []) if hit else []
+        if not uris:
+            return None
+        if len(uris) == 1:
+            return uris[0]
+
+        def closeness(uri):
+            others = [self.films[c] for c in context if c != uri and c in self.films]
+            film = self.films[uri]
+            shared = sum(self.idf[f].get(v, 0) for other in others for f in FEATURES
+                         for v in film.attrs[f] & other.attrs[f])
+            return shared, film.votes
+        return max(uris, key=closeness)
+
+    def resolve_titles(self, titles):
+        # first the titles with one film, then the ambiguous ones, judged against the others
+        first = {t: self.resolve_title(t) for t in titles}
+        picked = [u for u in first.values() if u]
+        out = []
+        for t in titles:
+            uri = self.resolve_title(t, context=picked)
+            if uri and uri not in out:
+                out.append(uri)
+        return out
+
+    # ------------------------------------------------------------------ what liked films share
+
+    def shared_attributes(self, liked):
+        films = [self.films[u] for u in liked if u in self.films]
+        if not films:
+            return []
+        support = Counter((f, v) for film in films for f in FEATURES for v in film.attrs[f])
+        need = 2 if len(films) > 1 else 1
+        scored = []
+        for (f, v), n in support.items():
+            if n < need:
+                continue
+            idf = self.idf[f].get(v, 0)
+            if idf < 0.5:        # shared by most films, says nothing
+                continue
+            # shared by all liked films counts clearly more than shared by some
+            scored.append((f, v, FEATURES[f][1] * idf * (n / len(films)) ** 2))
+        scored.sort(key=lambda x: -x[2])
+        return scored[:8]
+
+    # ------------------------------------------------------------------ recommending
+
+    def _filters(self, p):
+        # (name, test, order in which it is given up when nothing matches)
+        out = []
+        if p.genres:
+            values = set().union(*(self.genre_values.get(g, set()) for g in p.genres))
+            out.append(("genre", lambda f, vs=values: bool(f.attrs["genre"] & vs), 4))
+        if p.people:
+            for person in p.people:
+                out.append((f"person:{person}",
+                            lambda f, x=person: any(x in f.attrs[r] for r in PEOPLE), 9))
+        if p.countries:
+            out.append(("country", lambda f, vs=set(p.countries): bool(f.attrs["country"] & vs), 2))
+        if p.studios:
+            out.append(("studio", lambda f, vs=set(p.studios): bool(f.attrs["studio"] & vs), 1))
+        if p.year_from or p.year_to:
+            lo, hi = p.year_from or 0, p.year_to or 9999
+            out.append(("period", lambda f: f.year is not None and lo <= f.year <= hi, 3))
+        if p.award:
+            out.append(("award", lambda f: bool(f.attrs["award"]), 0))
+        return out
+
+    def _hard_excludes(self, p):
+        bad_genres = set().union(*(self.genre_values.get(g, set()) for g in p.not_genres)) if p.not_genres else set()
+        skip = set(p.liked) | p.disliked | p.seen | p.shown
+
+        def ok(film):
+            if film.uri in skip:
                 return False
-        if self._mentioned_values(text):
+            if bad_genres and film.attrs["genre"] & bad_genres:
+                return False
+            if p.not_people and any(film.attrs[r] & p.not_people for r in PEOPLE):
+                return False
             return True
-        if self._film_ids(entities) and (self._liked_film_reference(text) or SEEN_FILM_RX.search(text)):
-            return True
-        return bool(re.search(r"\b(more|another|again|different|similar|else)\b", text, re.I))
+        return ok
 
-    def is_preference_statement(self, text, entities):
-        return bool(
-            self._mentioned_values(text)
-            or (
-                self._film_ids(entities)
-                and (self._liked_film_reference(text) or SEEN_FILM_RX.search(text))
-            )
-        )
+    def fits(self, uri, p):
+        # does an already shown film still fit after the user narrowed things down?
+        film = self.films[uri]
+        q = Prefs(**{**p.__dict__, "shown": set()})
+        return self._hard_excludes(q)(film) and all(test(film) for _, test, _ in self._filters(q))
 
-    def recommend(self, text, entities, conversation_id=None):
-        with self._profile_lock:
-            return self._recommend_locked(text, entities, conversation_id)
+    @staticmethod
+    def popularity(film):
+        rating = film.rating / 5 if film.rating is not None else 0.4
+        return 0.55 * rating + 0.45 * min(math.log1p(film.votes) / math.log(101), 1)
 
-    def _recommend_locked(self, text, entities, conversation_id):
-        profile = self.profiles.setdefault(conversation_id, Profile())
-        mentioned = self._mentioned_values(text)
-        for feature, value, label, negative in mentioned:
-            if negative:
-                profile.avoided[feature].add(value)
-                profile.preferences[feature].discard(value)
-                profile.required[feature].discard(value)
+    @staticmethod
+    def match(film, shared):
+        # each kind of attribute counts once, with its best value, so many small links can't outweigh a strong one
+        best = {}
+        for f, v, w in shared:
+            if v in film.attrs[f]:
+                best[f] = max(best.get(f, 0), w)
+        return sum(best.values())
+
+    def recommend(self, p: Prefs, n=3) -> Result:
+        shared = self.shared_attributes(p.liked)
+        tops = {}
+        for f, _, w in shared:
+            tops[f] = max(tops.get(f, 0), w)
+        total_weight = sum(tops.values()) or 1
+        ok = self._hard_excludes(p)
+        filters = self._filters(p)
+        dropped = []
+        while True:
+            pool = [f for f in self.films.values() if ok(f) and all(test(f) for _, test, _ in filters)]
+            if shared:
+                scored = []
+                for film in pool:
+                    match = self.match(film, shared) / total_weight
+                    if match > 0:
+                        scored.append((0.8 * match + 0.2 * self.popularity(film), film))
             else:
-                profile.preferences[feature].add(value)
-                profile.required[feature].add(value)
-                profile.avoided[feature].discard(value)
-
-        named_films = self._film_ids(entities)
-        profile.excluded.update(named_films)
-        if self._liked_film_reference(text):
-            for qid in named_films:
-                film = self.films[qid]
-                for feature, values in film.attrs.items():
-                    profile.preferences[feature].update(values)
-
-        year_range = self._year_range(text)
-        if year_range:
-            profile.year_min, profile.year_max = year_range
-
-        constraints = self._constraints(profile)
-        candidates = [
-            film for qid, film in self.films.items()
-            if qid not in profile.excluded
-        ]
-        matches = self._apply_constraints(candidates, constraints)
-        relaxed = []
-        for constraint in constraints:
-            if matches:
+                scored = [(self.popularity(film), film) for film in pool]
+            if scored or not filters:
                 break
-            relaxed.append(constraint["description"])
-            remaining = [item for item in constraints if item is not constraint]
-            matches = self._apply_constraints(candidates, remaining)
-            constraints = remaining
+            # nothing fits everything: give up the least important preference and say so
+            name, _, _ = min(filters, key=lambda x: x[2])
+            dropped.append(name)
+            filters = [x for x in filters if x[0] != name]
+        scored.sort(key=lambda x: (-x[0], x[1].title))
+        picks = [(film, self.reason(film, p, shared)) for _, film in scored[:n]]
+        return Result(picks, shared, dropped, len(scored))
 
-        if not matches:
-            return "Sorry, I couldn't find any eligible movies in the available film data."
+    # ------------------------------------------------------------------ explaining
 
-        ranked = sorted(
-            matches,
-            key=lambda film: self._score(film, profile),
-            reverse=True,
-        )[:3]
-        lines = [f"Here are {len(ranked)} movies you may like:"]
-        for film in ranked:
-            lines.append(f"{len(lines)}. {film.title} — {self._reason(film, profile)}")
-        if relaxed:
-            lines.append("I relaxed these filters because no movies matched all of them: "
-                         + "; ".join(relaxed) + ".")
-        question = self._next_question(matches, profile)
-        if question:
-            lines.append("A useful next question: " + question)
-        return "\n".join(lines)
-
-    def _film_ids(self, entities):
-        result = set()
-        for entity in entities or []:
-            for qid in entity.get("entity_ids", []):
-                if qid in self.films:
-                    result.add(qid)
-        return result
-
-    @staticmethod
-    def _liked_film_reference(text):
-        normalized = normalize(text)
-        return bool(
-            LIKED_FILM_RX.search(text)
-            and not re.search(r"\b(?:don t|do not|not)\s+like\b", normalized)
-        )
-
-    def _mentioned_values(self, text):
-        normalized = normalize(text)
-        tokens = list(re.finditer(r"\w+", normalized))
-        words = [token.group() for token in tokens]
-        matches = []
-        index = 0
-        while index < len(words):
-            node = self._matcher
-            best = None
-            best_end = index
-            end = index
-            while end < len(words) and words[end] in node:
-                node = node[words[end]]
-                end += 1
-                if None in node:
-                    best = node[None]
-                    best_end = end
-            if best is None:
-                index += 1
-                continue
-            context_start = max(0, tokens[index].start() - 70)
-            context = normalized[context_start:tokens[index].start()].rsplit(" but ", 1)[-1]
-            negative = bool(NEGATIVE_RX.search(context))
-            matches.extend((feature, value, label, negative) for feature, value, label in best)
-            index = best_end
-        return matches
-
-    @staticmethod
-    def _year_range(text):
-        normalized = normalize(text)
-        decade = DECADE_RX.search(normalized)
-        if decade:
-            start = int(decade.group(1) + "0")
-            return start, start + 9
-        match = YEAR_RANGE_RX.search(normalized)
-        if match:
-            first, last = int(match.group(1)), int(match.group(2))
-            return min(first, last), max(first, last)
-        match = YEAR_BOUND_RX.search(normalized)
-        if not match:
-            return None
-        direction, raw_year = match.groups()
-        year = int(raw_year)
-        if direction in ("before", "earlier than"):
-            return None, year - 1
-        if direction in ("after", "later than"):
-            return year + 1, None
-        if direction == "since":
-            return year, None
-        return year, year
-
-    @staticmethod
-    def _constraints(profile):
-        constraints = []
-        for feature, values in profile.required.items():
-            if values:
-                labels = ", ".join(sorted(values))
-                constraints.append({
-                    "description": f"{FEATURE_NAMES[feature]}: {labels}",
-                    "match": lambda film, f=feature, v=set(values): bool(film.attrs[f] & v),
-                    "priority": RELAX_PRIORITY[feature],
-                })
-        for feature, values in profile.avoided.items():
-            if values:
-                labels = ", ".join(sorted(values))
-                constraints.append({
-                    "description": f"avoiding {FEATURE_NAMES[feature]}: {labels}",
-                    "match": lambda film, f=feature, v=set(values): not bool(film.attrs[f] & v),
-                    "priority": 6,
-                })
-        if profile.year_min is not None or profile.year_max is not None:
-            low, high = profile.year_min, profile.year_max
-            description = "release year"
-            if low is not None and high is not None:
-                description += f" {low}-{high}"
-            elif low is not None:
-                description += f" from {low}"
-            else:
-                description += f" before {high + 1}"
-            constraints.append({
-                "description": description,
-                "match": lambda film, lo=low, hi=high: (
-                    film.year is not None and (lo is None or film.year >= lo)
-                    and (hi is None or film.year <= hi)
-                ),
-                "priority": 4,
-            })
-        return sorted(constraints, key=lambda item: item["priority"])
-
-    @staticmethod
-    def _apply_constraints(candidates, constraints):
-        return [film for film in candidates if all(item["match"](film) for item in constraints)]
-
-    def _baseline_score(self, film):
-        rating_score = min(max(film.rating / 5, 0), 1) if film.rating is not None else 0.5
-        popularity_score = min(math.log1p(film.popularity) / math.log(101), 1)
-        return 0.65 * rating_score + 0.35 * popularity_score
-
-    def _preference_score(self, film, profile):
-        active = [(feature, values) for feature, values in profile.preferences.items() if values]
-        total_weight = sum(FEATURES[feature][1] for feature, _ in active)
-        if not total_weight:
-            return 0.0
-        score = 0.0
-        for feature, values in active:
-            weights = self.idf[feature]
-            total = sum(weights.get(value, 1.0) for value in values)
-            overlap = film.attrs[feature] & values
-            matched = sum(weights.get(value, 1.0) for value in overlap)
-            score += FEATURES[feature][1] * (matched / total if total else 0.0)
-        return score / total_weight
-
-    def _score(self, film, profile):
-        preference = self._preference_score(film, profile)
-        if not any(profile.preferences.values()):
-            return self._baseline_score(film)
-        return 0.78 * preference + 0.22 * self._baseline_score(film)
-
-    def _reason(self, film, profile):
-        reasons = []
-        for feature, _ in FEATURES.items():
-            matched = film.attrs[feature] & profile.preferences.get(feature, set())
-            if matched:
-                label = self.value_labels[feature].get(sorted(matched)[0], sorted(matched)[0])
-                reasons.append(f"matches your {FEATURE_NAMES[feature]} preference ({label})")
-            if len(reasons) == 2:
-                break
-        if film.rating is not None:
-            rating = f"rated {film.rating:.1f}/5"
-            if film.popularity:
-                rating += f" by {film.popularity} users"
-            reasons.append(rating)
-        elif film.popularity:
-            reasons.append(f"popular with {film.popularity} users")
-        if not reasons:
-            reasons.append("available in the movie catalog")
-        return "; ".join(reasons) + "."
-
-    def _next_question(self, candidates, profile):
-        choices = []
-        for feature, values in profile.preferences.items():
-            if values:
-                choices.append(feature)
-        if profile.year_min is not None or profile.year_max is not None:
-            choices.append("decade")
-
-        options = {}
-        for feature in FEATURES:
-            if feature in choices:
-                continue
-            counts = Counter(value for film in candidates for value in film.attrs[feature])
-            if counts:
-                options[feature] = counts
-        if "decade" not in choices:
-            counts = Counter(
-                f"{(film.year // 10) * 10}s"
-                for film in candidates if film.year is not None
-            )
-            if counts:
-                options["decade"] = counts
-        if not options:
-            return None
-
-        weights = {"genre": 0.50, "director": 0.20, "cast": 0.18, "country": 0.12, "decade": 0.15}
-        feature, counts = max(
-            options.items(),
-            key=lambda item: weights[item[0]] * self._entropy(item[1]),
-        )
-        examples = [
-            self.value_labels[feature].get(value, value)
-            for value, _ in counts.most_common(3)
-        ] if feature != "decade" else [value for value, _ in counts.most_common(3)]
+    def describe(self, feature, value, film=None):
         if feature == "decade":
-            examples = [f"the {value}" for value in examples]
-            question = "What decade are you in the mood for"
-        else:
-            question = {
-                "genre": "Which genres do you enjoy",
-                "director": "Do you have a preferred director",
-                "cast": "Are there any actors you'd like to see",
-                "country": "Would you prefer films from a particular country",
-            }[feature]
-        if examples:
-            question += ", for example " + ", ".join(examples[:-1])
-            if len(examples) > 1:
-                question += " or "
-            question += examples[-1]
-        return question + "?"
+            return f"from the {value}"
+        name = self.label(value)
+        if not name:
+            return None
+        if feature in ROLE_WORDS:
+            return f"{ROLE_WORDS[feature]} {name}"
+        if feature == "genre":
+            return f"a {name}" if "film" in name else f"a {name} film"
+        if feature in ("country", "studio"):
+            return f"from {name}"
+        if feature == "series":
+            return f"part of {name}"
+        if feature == "characters":
+            return f"featuring {name}"
+        if feature == "award":
+            return f"won or was nominated for the {name}"
+        if feature == "language":
+            return f"in {name}"
+        return None
 
-    @staticmethod
-    def _entropy(counts):
-        total = sum(counts.values())
-        return -sum((count / total) * math.log(count / total) for count in counts.values())
+    def reason(self, film, p, shared):
+        parts, people_roles = [], defaultdict(list)
+        quiet = ("studio", "editor", "producer", "language", "photography")
+        links = [(f, v) for f, v, _ in shared if v in film.attrs[f] and f not in quiet]
+        links += [(role, person) for person in p.people for role in PEOPLE if person in film.attrs[role]]
+        for f, v in links:
+            if f in ROLE_WORDS and self.label(v):
+                if not people_roles[v]:
+                    parts.append(("person", v))
+                if f not in people_roles[v]:
+                    people_roles[v].append(f)
+            else:
+                text = self.describe(f, v)
+                if text and ("text", text) not in parts:
+                    parts.append(("text", text))
+        out = []
+        for kind, value in parts[:2]:
+            if kind == "text":
+                out.append(value)
+            else:
+                # one person in several roles: "written and directed by X"
+                verbs = [ROLE_WORDS[r].replace(" by", "") for r in people_roles[value][:2]]
+                if verbs == ["starring"]:
+                    out.append(f"starring {self.label(value)}")
+                else:
+                    verbs = [v for v in verbs if v != "starring"] or ["starring"]
+                    out.append(f"{' and '.join(verbs)} by {self.label(value)}" if verbs != ["starring"]
+                               else f"starring {self.label(value)}")
+        if not out and film.votes >= 60 and (film.rating or 0) >= 3.5:
+            out.append("popular and highly rated")
+        return join_and(out)
+
+    def shared_summary(self, shared):
+        # a short sentence on what the liked films have in common, from labelled values only
+        texts, roles = [], {}
+        for f, v, _ in shared:
+            if f in ("director", "writer") and self.label(v):
+                if v in roles:
+                    roles[v].append(f)
+                    continue
+                roles[v] = [f]
+                texts.append(("person", v))
+            elif f == "decade":
+                texts.append(f"they're from the {v}")
+            elif self.label(v):
+                name = self.label(v)
+                texts.append({
+                    "director": f"they were directed by {name}", "writer": f"they were written by {name}",
+                    "costume": f"{name} designed the costumes", "composer": f"{name} wrote the music",
+                    "cast": f"{name} is in them", "genre": f"they're {name}s" if "film" in name else f"they're {name} films",
+                    "country": f"they come from {name}", "series": f"they belong to {name}",
+                    "award": f"they won or were nominated for the {name}",
+                }.get(f, ""))
+            texts = [t for t in texts if t]
+            if len(texts) == 2:
+                break
+        out = []
+        for t in texts:
+            if isinstance(t, tuple):
+                verbs = sorted(("directed" if r == "director" else "written") for r in roles[t[1]])
+                out.append(f"they were {' and '.join(sorted(verbs, reverse=True))} by {self.label(t[1])}")
+            else:
+                out.append(t)
+        return join_and(out)
+
+    # ------------------------------------------------------------------ helping the dialogue
+
+    def frequent_person(self, films, p, role="cast"):
+        # the person who shows up most in these films, to suggest when the user has seen them all
+        counts = Counter(v for u in films if u in self.films for v in self.films[u].attrs[role])
+        for person, n in sorted(counts.items(), key=lambda x: (-x[1], -self.credits(x[0]))):
+            if n >= 2 and person not in p.people and person not in p.not_people and self.label(person):
+                return person
+        return None
+
+    def ask_options(self, p, feature, k=3):
+        # most common values among the current matches, to offer as examples in a question
+        res = self.recommend(p, n=200)
+        counts = Counter(v for film, _ in res.picks for v in film.attrs[feature] if feature == "decade" or self.label(v))
+        return [v for v, _ in counts.most_common(k)]
