@@ -279,8 +279,15 @@ class Recommender:
             return set()
         return {v for v, lab in self.studio_labels.items() if re.search(rf"\b{re.escape(key)}\b", lab)}
 
-    def resolve_franchise(self, words):
-        return self.franchise_names.get(re.sub(r"[^a-z0-9]", "", key_of(words)), set())
+    def resolve_franchise(self, words, partial=False):
+        compact = re.sub(r"[^a-z0-9]", "", key_of(words))
+        found = self.franchise_names.get(compact, set())
+        if not found and partial and len(compact) >= 5:
+            # "narnia" -> "The Chronicles of Narnia"; only when the word picks out very few franchises
+            keys = [k for k in self.franchise_names if compact in k]
+            if 0 < len(keys) <= 3:
+                found = set().union(*(self.franchise_names[k] for k in keys))
+        return found
 
     def resolve_title(self, title, context=()):
         """One film for a title. Several films share some titles; the one closest to the other liked films
@@ -296,6 +303,10 @@ class Recommender:
         if not uris:
             starts = [u for k in self.kb.title_keys(key) for u in self.title_keys.get(k, [])]
             uris = starts
+        if not uris:
+            # a franchise name ("Narnia") stands for its first film
+            members = {u for f, v in self.resolve_franchise(title, partial=True) for u in self.index[f].get(v, ())}
+            uris = [min(members, key=lambda u: self.films[u].year or 9999)] if members else []
         if not uris:
             hit = process.extractOne(key, self.title_list, scorer=fuzz.ratio, score_cutoff=90)
             uris = self.title_keys.get(hit[0], []) if hit else []

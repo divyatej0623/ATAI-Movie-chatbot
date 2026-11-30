@@ -59,6 +59,13 @@ User: I loved Amelie and hated Taxi Driver, any ideas?
 
 NAME_FIELDS = ("liked_films", "disliked_films", "seen_films", "people", "not_people")
 LIST_FIELDS = NAME_FIELDS + ("genres", "not_genres")
+FIELD_ALIASES = {"genre": "genres", "not_genre": "not_genres", "excluded_genres": "not_genres",
+                 "person": "people", "actor": "people", "actors": "people", "director": "people",
+                 "directors": "people", "not_person": "not_people", "excluded_people": "not_people",
+                 "movies": "liked_films", "films": "liked_films", "liked_movies": "liked_films",
+                 "disliked_movies": "disliked_films", "not_liked_films": "disliked_films",
+                 "seen_movies": "seen_films", "watched_films": "seen_films", "countries": "country",
+                 "production_company": "studio"}
 
 NO_PREF_RX = re.compile(r"\b(you (choose|pick|decide)|i don ?t (know|mind|care)|i do not (mind|care)|"
                         r"doesn ?t matter|does not matter|whatever|surprise me|anything is fine|no preference)\b", re.I)
@@ -180,6 +187,22 @@ class SlotReader:
 
     @staticmethod
     def _fix(out, message, bot_said):
+        # the model sometimes uses its own field names or a single value instead of a list
+        for alias, target in FIELD_ALIASES.items():
+            if alias in out:
+                value = out.pop(alias)
+                if target in LIST_FIELDS:
+                    value = value if isinstance(value, list) else [value]
+                    out[target] = list(out.get(target) or []) + value
+                elif target not in out:
+                    out[target] = value
+        if isinstance(out.get("year"), (int, str)) and str(out["year"]).isdigit():
+            year = int(out.pop("year"))
+            out.setdefault("year_from", year)
+            out.setdefault("year_to", year)
+        for f in LIST_FIELDS:
+            if isinstance(out.get(f), str):
+                out[f] = [out[f]]
         # names only count when the user actually wrote them (the bot's own message is no source)
         text = normalize(message)
         words = set(text.split())
@@ -200,6 +223,11 @@ class SlotReader:
         # small, well-known phrasings the model gets wrong now and then
         if NO_PREF_RX.search(message) and out["act"] in ("add", "other", "affirm"):
             out["act"] = "no_preference"
+        # acts the model copies from the bot's own question ("Want more like these?") need the user's words too
+        if out["act"] == "more" and not MORE_RX.search(message):
+            out["act"] = "add"
+        if out["act"] == "why" and not re.search(r"\bwhy\b", message, re.I):
+            out["act"] = "add"
         if RESTART_RX.search(message):
             out["act"] = "restart"
         if SEEN_ALL_RX.search(message):

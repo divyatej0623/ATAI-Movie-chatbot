@@ -17,8 +17,25 @@ N_PICKS = 3
 ORDER_OLD = re.compile(r"\b(first|start|starting|earliest|original|oldest)\b", re.I)
 ORDER_NEW = re.compile(r"\b(latest|newest|most recent|recent one|last one)\b", re.I)
 DIFFERENT = re.compile(r"\b(different|something else|other kind|change it|not (like )?th(ese|ose|at))\b", re.I)
+ACK = re.compile(r"^\s*(ok(ay)?|sounds (good|great)|great|nice|cool|perfect|awesome|thanks?|thank you|"
+                 r"will do|alright|i('ll| will| would| d) (watch|try|check out|go with)|i('d| would) like to watch)\b", re.I)
+PICK = re.compile(r"\b(which (one|of (them|these|those))|pick (the |one|a )?(best|one)?|best one|the best|"
+                  r"help me (pick|choose|decide)|which should i|should i (watch|start with))\b", re.I)
+NOT_ACK = re.compile(r"\b(but|more|another|different|else|seen|watched|instead|not|no)\b", re.I)
+MOODS = [
+    (re.compile(r"\bnostalgi", re.I), {"year_to": 1999}),
+    (re.compile(r"\b(cheer (me )?up|feel[- ]good|uplifting|happy|light[- ]hearted|laugh|funny)\b", re.I),
+     {"genres": ["comedy"]}),
+    (re.compile(r"\b(scary|scare me|creepy|spooky)\b", re.I), {"genres": ["horror"]}),
+    (re.compile(r"\b(romantic|date night|love story)\b", re.I), {"genres": ["romance"]}),
+    (re.compile(r"\b(suspense|suspenseful|tense|edge of my seat|thrilling)\b", re.I), {"genres": ["thriller"]}),
+    (re.compile(r"\b(mind[- ](bending|blowing)|twist)\b", re.I), {"genres": ["science fiction"]}),
+    (re.compile(r"\b(cry|tearjerker|emotional|sad)\b", re.I), {"genres": ["drama"]}),
+    (re.compile(r"\b(action[- ]packed|adrenaline|explosions)\b", re.I), {"genres": ["action"]}),
+    (re.compile(r"\b(with (my )?(kids|children|family)|family night)\b", re.I), {"genres": ["family"]}),
+]
 ORDINAL = re.compile(r"\b(first|1st|second|2nd|third|3rd|last)( one| movie| film)\b", re.I)
-ADD_ON = re.compile(r"\b(more|also|too|as well|but|instead|only|just)\b", re.I)
+ADD_ON = re.compile(r"\b(more|also|too|as well|but|instead|only|just|accordingly|then)\b", re.I)
 TAKE = re.compile(r"\b(watch|go with|take|try|pick|choose|sounds good)\b", re.I)
 REC_CUES = re.compile(
     r"\b(recommend\w*|suggest\w*|what (else |other \w+ )?(should|could|can) i watch|something to watch|"
@@ -36,6 +53,7 @@ class Room:
     asked: set = field(default_factory=set)
     explained: bool = False
     active: bool = False
+    missing: list = field(default_factory=list)
 
 
 class Dialogue:
@@ -140,15 +158,24 @@ class Dialogue:
             # "the avengers movies" means the series; "I liked Avatar" means the one film with that title
             norm = key_of(text)
             as_group = {f for f in franchises if re.search(
-                rf"(\b{f}\s+(movies|films|ones|series|franchise|saga)\b|\bwith (the )?{f}\b|\b(of|the) {f}\b(?!\s+and)|"
+                rf"(\b{f}\s+(movies|films|ones|series|franchise|saga)\b|\bwith (the )?{f}\b|\bof (the )?{f}\b(?!\s+and)|"
                 rf"\b{f} in it\b)", norm)}
             titles = {key_of(t) for t in slots.get("liked_films", [])}
-            slots["franchises"] = [f for f in slots["franchises"] if f in as_group or not self.rec.title_keys.get(f)
-                                   and f not in titles]
+            slots["franchises"] = [f for f in slots["franchises"] if f in as_group or not self.rec.title_keys.get(key_of(f))
+                                   and key_of(f) not in titles]
             slots["liked_films"] = [t for t in slots.get("liked_films", []) if key_of(t) not in as_group]
             for f in ("franchises", "liked_films"):
                 if not slots[f]:
                     slots.pop(f)
+        for rx, adds in MOODS:
+            if rx.search(text):
+                for f, v in adds.items():
+                    if f == "genres" and not slots.get("genres"):
+                        slots["genres"] = list(v)
+                    elif f == "year_to" and not re.search(r"\d", text):
+                        # no year in the message: the mood decides, not the model's guess
+                        slots.pop("year_from", None)
+                        slots["year_to"] = v
         if ORDINAL.search(text) and TAKE.search(text):
             pass   # "I'll watch the first one" picks a suggestion, it isn't about release order
         elif ORDER_OLD.search(text):
@@ -166,7 +193,8 @@ class Dialogue:
         act = slots["act"]
         has_new = self._has_content(slots)
         wants_other = room.question and room.question[0] == "different" and has_new
-        fresh = has_new and REC_CUES.search(text) and not ADD_ON.search(text) and not room.question
+        answering = room.question and room.question[0] in ("person", "period", "genre", "studio")
+        fresh = has_new and REC_CUES.search(text) and not ADD_ON.search(text) and not answering
         if act == "restart" or wants_other or fresh:
             # a fresh set of preferences replaces the old one; what was seen or shown stays excluded
             room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen, shown=p.shown)
@@ -187,7 +215,9 @@ class Dialogue:
             elif rec.resolve_country(g):
                 slots["country"] = g
         if liked_titles:
-            p.liked = list(dict.fromkeys(p.liked + rec.resolve_titles(liked_titles)))
+            found = rec.resolve_titles(liked_titles)
+            room.missing = [t for t in liked_titles if not rec.resolve_title(t)]
+            p.liked = list(dict.fromkeys(p.liked + found))
         for title in slots.get("disliked_films", []):
             uri = rec.resolve_title(title)
             if uri:
@@ -250,6 +280,9 @@ class Dialogue:
         act = slots["act"]
         if act == "why" and room.last_picks:
             return self._explain(room)
+        reply = self._chat_reply(room, slots, text)
+        if reply:
+            return reply
         asked_before = room.question
         before = (set(room.prefs.genres), set(room.prefs.people), set(room.prefs.countries),
                   room.prefs.year_from, room.prefs.year_to)
@@ -257,7 +290,7 @@ class Dialogue:
         narrowed = before != (set(room.prefs.genres), set(room.prefs.people), set(room.prefs.countries),
                               room.prefs.year_from, room.prefs.year_to)
         # the user turned down or narrowed the last suggestions: keep the ones that still fit
-        if room.last_picks and act in ("add", "change", "deny", "other") and act != "restart":
+        if room.last_picks and act not in ("restart", "more") and not REC_CUES.search(text):
             rejected = any(u in room.prefs.seen | room.prefs.disliked for u in room.last_picks)
             if rejected or narrowed:
                 left = [u for u in room.last_picks if self.rec.fits(u, room.prefs)]
@@ -271,6 +304,9 @@ class Dialogue:
         notes = []
         if slots.get("max_minutes"):
             notes.append("I don't have running times in my data, so I can't filter by length.")
+        if room.missing:
+            notes.append(f"I couldn't find {join_and(room.missing)} in my movie data.")
+            room.missing = []
 
         if room.last_picks and not self._has_content(slots) and DIFFERENT.search(text):
             room.question = ("different", None)
@@ -333,6 +369,42 @@ class Dialogue:
         room.last_picks = [film.uri for film, _ in result.picks]
         p.shown |= set(room.last_picks)
         return " ".join(notes + [self._recommendation_text(room, result)])
+
+    def _chat_reply(self, room, slots, text):
+        # not every message asks for new films: thanks, picking one of the suggestions, choosing one to watch
+        if not room.last_picks:
+            return None
+        norm = key_of(text)
+        named = [u for u in room.last_picks if key_of(self.rec.films[u].title) in norm]
+        new_info = any(slots.get(f) for f in ("genres", "not_genres", "people", "not_people", "franchises", "country",
+                                                "studio", "year_from", "year_to", "award"))
+        if PICK.search(text) and not new_info:
+            options = named or room.last_picks
+            best = max(options, key=lambda u: self.rec.popularity(self.rec.films[u]))
+            film = self.rec.films[best]
+            why = self.rec.reason(film, room.prefs, self.rec.shared_attributes(room.prefs.liked))
+            room.question = ("more", None)
+            if why and why != "popular and highly rated":
+                return (f"If I had to pick one, I'd go with {self._title(film)} ({why}). It's also the most popular "
+                        f"of them with viewers.")
+            return f"If I had to pick one, I'd go with {self._title(film)}. It's the most popular of them with viewers."
+        plain_ack = ((ACK.search(text) or TAKE.search(text)) and not NOT_ACK.search(text) and not new_info
+                     and not REC_CUES.search(text) and not slots.get("liked_films"))
+        picked_one = bool(named) and bool(TAKE.search(text) or ACK.search(text)) and not new_info
+        accepting = plain_ack or picked_one
+        if accepting:
+            room.question = ("more", None)
+            if named:
+                chosen = named[0]
+                if chosen not in room.prefs.liked:
+                    room.prefs.liked.append(chosen)
+                return random.choice([f"Great choice, enjoy {self._title(self.rec.films[chosen])}! Let me know if "
+                                      f"you'd like more movies like it.",
+                                      f"{self._title(self.rec.films[chosen])} it is, enjoy! I can suggest similar "
+                                      f"movies whenever you like."])
+            return random.choice(["Great, enjoy them! If you want more suggestions later, just tell me what you're in "
+                                  "the mood for.", "Glad I could help. Enjoy the movies!"])
+        return None
 
     # ------------------------------------------------------------------ replies
 
