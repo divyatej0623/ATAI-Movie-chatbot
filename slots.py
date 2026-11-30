@@ -92,6 +92,11 @@ def genre_mentioned(genre, text):
     return any(s in text for s in stems)
 
 
+STUDIO_RX = re.compile(r"\b(disney|pixar|marvel|dreamworks|ghibli|warner bros|warner|paramount|universal|lionsgate|"
+                       r"a24|miramax|lucasfilm|columbia|metro goldwyn mayer|mgm|20th century fox|illumination|"
+                       r"blumhouse|aardman|laika)\b", re.I)
+
+
 def decade_of(text):
     m = DECADE_RX.search(text)
     if not m:
@@ -126,6 +131,7 @@ class SlotReader:
                 self.model, self.tokenizer = load(name)
                 self.sampler = make_sampler(temp=0.0)
                 self._cache_prefix()
+                self._llm("hi", None)   # the first call is slow, so make it before any user is waiting
                 self.logger.info(f"Slot model {name} loaded in {time.time() - start:.1f}s")
                 return
             except Exception as exc:
@@ -214,6 +220,22 @@ class SlotReader:
                     out[f] = int(out[f])
                 except (TypeError, ValueError):
                     out.pop(f)
+        # the model sometimes fills fields with empty placeholders; a year must also appear in the message
+        for f in list(out):
+            if f != "act" and out[f] in ("", None, 0, False, [], {}):
+                out.pop(f)
+        if "max_minutes" in out and not re.search(r"\d", message):
+            out.pop("max_minutes")
+        studio = STUDIO_RX.search(message)
+        if studio and not out.get("studio"):
+            out["studio"] = studio.group(1)
+        years = [int(y) for y in re.findall(r"\b(1[89]\d\d|20\d\d)\b", message)]
+        for f in ("year_from", "year_to"):
+            if f in out and not (decade or asked_period or any(abs(out[f] - y) <= 1 for y in years)):
+                out.pop(f)
+        if not isinstance(out.get("country", ""), str) or not isinstance(out.get("studio", ""), str):
+            out.pop("country", None)
+            out.pop("studio", None)
 
     @staticmethod
     def rule_act(message):

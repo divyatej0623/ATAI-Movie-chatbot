@@ -10,9 +10,16 @@ from dataclasses import dataclass, field
 
 from recommender import PEOPLE, Prefs
 from slots import LIKE_RX, NO_PREF_RX, SlotReader, decade_of
+from qa import SKIP
 from textutils import join_and, key_of
 
 N_PICKS = 3
+ORDER_OLD = re.compile(r"\b(first|start|starting|earliest|original|oldest)\b", re.I)
+ORDER_NEW = re.compile(r"\b(latest|newest|most recent|recent one|last one)\b", re.I)
+DIFFERENT = re.compile(r"\b(different|something else|other kind|change it|not (like )?th(ese|ose|at))\b", re.I)
+ORDINAL = re.compile(r"\b(first|1st|second|2nd|third|3rd|last)( one| movie| film)\b", re.I)
+ADD_ON = re.compile(r"\b(more|also|too|as well|but|instead|only|just)\b", re.I)
+TAKE = re.compile(r"\b(watch|go with|take|try|pick|choose|sounds good)\b", re.I)
 REC_CUES = re.compile(
     r"\b(recommend\w*|suggest\w*|what (else |other \w+ )?(should|could|can) i watch|something to watch|"
     r"anything to watch|similar (movies|films)|movies? like|films? like|what else|i('m| am) in the mood for|"
@@ -83,7 +90,7 @@ class Dialogue:
     def _has_content(slots):
         return any(slots.get(f) for f in ("liked_films", "disliked_films", "seen_films", "genres", "not_genres",
                                           "people", "not_people", "country", "studio", "year_from", "year_to",
-                                          "award"))
+                                          "award", "franchises"))
 
     def _rule_slots(self, text, slots):
         # no model: films and people from the entity linker, genres and countries from the graph's own words
@@ -118,6 +125,36 @@ class Dialogue:
                 slots.setdefault("not_people" if negative else "people", []).append(e["text"])
             elif any(u in self.rec.films for u in e["entity_ids"]) and LIKE_RX.search(text) and not negative:
                 slots.setdefault("liked_films", []).append(e["text"])
+        words = key_of(text).split()
+        franchises = set()
+        for n in (3, 2, 1):
+            for i in range(len(words) - n + 1):
+                chunk = " ".join(words[i:i + n])
+                if n == 1 and (chunk in SKIP or len(chunk) < 4):
+                    continue
+                found = self.rec.resolve_franchise(chunk)
+                if found:
+                    franchises.add(chunk)
+        if franchises:
+            slots["franchises"] = sorted(franchises, key=len, reverse=True)[:2]
+            # "the avengers movies" means the series; "I liked Avatar" means the one film with that title
+            norm = key_of(text)
+            as_group = {f for f in franchises if re.search(
+                rf"(\b{f}\s+(movies|films|ones|series|franchise|saga)\b|\bwith (the )?{f}\b|\b(of|the) {f}\b(?!\s+and)|"
+                rf"\b{f} in it\b)", norm)}
+            titles = {key_of(t) for t in slots.get("liked_films", [])}
+            slots["franchises"] = [f for f in slots["franchises"] if f in as_group or not self.rec.title_keys.get(f)
+                                   and f not in titles]
+            slots["liked_films"] = [t for t in slots.get("liked_films", []) if key_of(t) not in as_group]
+            for f in ("franchises", "liked_films"):
+                if not slots[f]:
+                    slots.pop(f)
+        if ORDINAL.search(text) and TAKE.search(text):
+            pass   # "I'll watch the first one" picks a suggestion, it isn't about release order
+        elif ORDER_OLD.search(text):
+            slots["order"] = "oldest"
+        elif ORDER_NEW.search(text):
+            slots["order"] = "newest"
         # a genre slot holding a person's name ("directed by X") is dropped; the person was added above
         slots["genres"] = [g for g in slots.get("genres", []) if self.rec.resolve_genre(g)
                            or self.rec.resolve_country(g)]
@@ -128,7 +165,9 @@ class Dialogue:
         p, rec = room.prefs, self.rec
         act = slots["act"]
         has_new = self._has_content(slots)
-        if act == "restart" or (act == "new_request" and has_new and room.active and not room.question):
+        wants_other = room.question and room.question[0] == "different" and has_new
+        fresh = has_new and REC_CUES.search(text) and not ADD_ON.search(text) and not room.question
+        if act == "restart" or wants_other or fresh:
             # a fresh set of preferences replaces the old one; what was seen or shown stays excluded
             room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen, shown=p.shown)
             room.asked, room.explained = set(), False
@@ -183,6 +222,12 @@ class Dialogue:
             p.year_from, p.year_to = slots.get("year_from"), slots.get("year_to")
         if slots.get("award") is True:
             p.award = True
+        franchises = set().union(*(rec.resolve_franchise(f) for f in slots.get("franchises", []))) \
+            if slots.get("franchises") else set()
+        if franchises:
+            p.franchises = franchises
+        if slots.get("order"):
+            p.order = slots["order"]
 
         # answers to our own last question
         if room.question and act in ("affirm", "add") and not has_new:
@@ -226,6 +271,28 @@ class Dialogue:
         notes = []
         if slots.get("max_minutes"):
             notes.append("I don't have running times in my data, so I can't filter by length.")
+
+        if room.last_picks and not self._has_content(slots) and DIFFERENT.search(text):
+            room.question = ("different", None)
+            return random.choice([
+                "No problem! What should be different: the genre, the time period, or can you name a movie you "
+                "enjoyed?",
+                "Sure. What would you like instead, another genre, another decade, or something like a movie you "
+                "love?"])
+        ordinal = ORDINAL.search(text)
+        if ordinal and room.last_picks and TAKE.search(text):
+            index = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "last": -1}[ordinal.group(1).lower()]
+            if -len(room.last_picks) <= index < len(room.last_picks):
+                chosen = room.last_picks[index]
+                p.order = None
+                if chosen not in p.liked:
+                    p.liked.append(chosen)
+        taken = [u for u in p.liked if u in room.last_picks]
+        if taken and TAKE.search(text) and not any(slots.get(f) for f in ("genres", "people", "franchises")):
+            title = self._title(self.rec.films[taken[-1]])
+            room.question = ("more", None)
+            return random.choice([f"Great choice, enjoy {title}! Let me know if you'd like more movies like it.",
+                                  f"{title} it is, enjoy! I can suggest similar movies whenever you like."])
 
         if act == "seen_all" and room.last_picks:
             person = self.rec.frequent_person(room.last_picks, p)
@@ -295,7 +362,10 @@ class Dialogue:
             top = next(((f, v) for f, v, _ in result.shared if self.rec.describe(f, v)), None)
             if not room.explained:
                 summary = self.rec.shared_summary(result.shared)
-                if summary:
+                if summary and len(p.liked) == 1:
+                    # one film: no "in common" sentence, the reason per suggestion says what links them
+                    lead += f"Here are some movies similar to {self.rec.films[p.liked[0]].title}. "
+                elif summary:
                     lead += f"Those movies have something in common: {summary}. "
                     room.explained = explained_now = True
             elif top and not any(top[1] in film.attrs[top[0]] for film, _ in result.picks):

@@ -51,6 +51,7 @@ class Assistant:
         start = time.time()
         try:
             reply = run_with_timeout(lambda: self._answer(message, conversation_id), ANSWER_TIMEOUT_S)
+            self.logger.info(f"Room {conversation_id} | user: {message!r} | bot: {reply!r}")
             self.logger.info(f"Answered in {time.time() - start:.2f}s")
             return reply
         except TimeoutError:

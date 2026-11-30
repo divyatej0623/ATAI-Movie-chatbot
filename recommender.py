@@ -29,7 +29,7 @@ FEATURES = {
     "director": (["P57"], 1.0),
     "writer": (["P58"], 0.8),
     "costume": (["P2515"], 0.9),
-    "series": (["P179"], 1.0),
+    "series": (["P179", "P8345"], 1.0),
     "composer": (["P86"], 0.5),
     "cast": (["P161"], 0.45),
     "photography": (["P344"], 0.4),
@@ -40,7 +40,7 @@ FEATURES = {
     "genre": (["P136", "P31"], 0.7),
     "country": (["P495"], 0.45),
     "language": (["P364"], 0.25),
-    "award": (["P166", "P1411"], 0.6),
+    "award": (["P166", "P1411"], 0.35),
     "decade": ([], 0.6),
 }
 PEOPLE = ("director", "writer", "cast", "composer", "costume", "photography", "editor", "producer")
@@ -95,12 +95,14 @@ class Prefs:
     not_people: set = field(default_factory=set)
     countries: set = field(default_factory=set)     # country uris
     studios: set = field(default_factory=set)       # studio uris
+    franchises: set = field(default_factory=set)    # (feature, value): film series, franchises, characters
     year_from: int = None
     year_to: int = None
     award: bool = False
+    order: str = None                               # "oldest" / "newest" puts the matches in release order
 
     def empty(self):
-        return not (self.liked or self.genres or self.people or self.countries or self.studios
+        return not (self.liked or self.genres or self.people or self.countries or self.studios or self.franchises
                     or self.year_from or self.year_to or self.award)
 
 
@@ -221,6 +223,17 @@ class Recommender:
                     self.people[key].add(value)
                     self.surnames[key.split()[-1]].add(value)
         self.people_keys = list(self.people)
+        # film series, franchises and characters by their name without spaces ("spiderman", "jamesbond")
+        self.franchise_names = defaultdict(set)
+        for feature in ("series", "characters"):
+            for value, films in self.index[feature].items():
+                name = self.label(value)
+                if not name or len(films) < 2:
+                    continue
+                key = re.sub(r"\b(in film|film series|films|film|trilogy|series|franchise|saga)\b", "", key_of(name))
+                compact = re.sub(r"[^a-z0-9]", "", key)
+                if len(compact) >= 4:
+                    self.franchise_names[compact].add((feature, value))
         self.title_keys = defaultdict(list)
         for film in self.films.values():
             self.title_keys[key_of(film.title)].append(film.uri)
@@ -266,6 +279,9 @@ class Recommender:
             return set()
         return {v for v, lab in self.studio_labels.items() if re.search(rf"\b{re.escape(key)}\b", lab)}
 
+    def resolve_franchise(self, words):
+        return self.franchise_names.get(re.sub(r"[^a-z0-9]", "", key_of(words)), set())
+
     def resolve_title(self, title, context=()):
         """One film for a title. Several films share some titles; the one closest to the other liked films
         wins, then the most popular. A film series stands for its first film."""
@@ -289,10 +305,12 @@ class Recommender:
             return uris[0]
 
         def closeness(uri):
+            # weighted like the recommender itself: each kind of attribute once, with its best shared value
             others = [self.films[c] for c in context if c != uri and c in self.films]
             film = self.films[uri]
-            shared = sum(self.idf[f].get(v, 0) for other in others for f in FEATURES
-                         for v in film.attrs[f] & other.attrs[f])
+            shared = sum(max((FEATURES[f][1] * self.idf[f].get(v, 0) for v in film.attrs[f] & other.attrs[f]),
+                             default=0)
+                         for other in others for f in FEATURES)
             return shared, film.votes
         return max(uris, key=closeness)
 
@@ -315,9 +333,11 @@ class Recommender:
             return []
         support = Counter((f, v) for film in films for f in FEATURES for v in film.attrs[f])
         need = 2 if len(films) > 1 else 1
+        # with one liked film everything is "shared"; stick to what people usually mean by a similar movie
+        single = ("director", "writer", "series", "cast", "genre", "composer", "country", "decade")
         scored = []
         for (f, v), n in support.items():
-            if n < need:
+            if n < need or (len(films) == 1 and f not in single):
                 continue
             idf = self.idf[f].get(v, 0)
             if idf < 0.5:        # shared by most films, says nothing
@@ -348,14 +368,18 @@ class Recommender:
             out.append(("period", lambda f: f.year is not None and lo <= f.year <= hi, 3))
         if p.award:
             out.append(("award", lambda f: bool(f.attrs["award"]), 0))
+        if p.franchises:
+            out.append(("franchise", lambda f, fr=set(p.franchises): any(v in f.attrs[k] for k, v in fr), 8))
         return out
 
     def _hard_excludes(self, p):
         bad_genres = set().union(*(self.genre_values.get(g, set()) for g in p.not_genres)) if p.not_genres else set()
         skip = set(p.liked) | p.disliked | p.seen | p.shown
+        # other films with the same title as a liked one (remakes, older versions) aren't news either
+        same_title = {key_of(self.films[u].title) for u in p.liked if u in self.films}
 
         def ok(film):
-            if film.uri in skip:
+            if film.uri in skip or key_of(film.title) in same_title:
                 return False
             if bad_genres and film.attrs["genre"] & bad_genres:
                 return False
@@ -410,6 +434,8 @@ class Recommender:
             dropped.append(name)
             filters = [x for x in filters if x[0] != name]
         scored.sort(key=lambda x: (-x[0], x[1].title))
+        if p.order in ("oldest", "newest"):
+            scored.sort(key=lambda x: (x[1].year or 9999) * (1 if p.order == "oldest" else -1))
         picks = [(film, self.reason(film, p, shared)) for _, film in scored[:n]]
         return Result(picks, shared, dropped, len(scored))
 
@@ -442,6 +468,7 @@ class Recommender:
         quiet = ("studio", "editor", "producer", "language", "photography")
         links = [(f, v) for f, v, _ in shared if v in film.attrs[f] and f not in quiet]
         links += [(role, person) for person in p.people for role in PEOPLE if person in film.attrs[role]]
+        links += [(k, v) for k, v in p.franchises if v in film.attrs[k]]
         for f, v in links:
             if f in ROLE_WORDS and self.label(v):
                 if not people_roles[v]:
@@ -453,7 +480,7 @@ class Recommender:
                 if text and ("text", text) not in parts:
                     parts.append(("text", text))
         out = []
-        for kind, value in parts[:2]:
+        for kind, value in parts[:1]:
             if kind == "text":
                 out.append(value)
             else:
@@ -471,8 +498,11 @@ class Recommender:
 
     def shared_summary(self, shared):
         # a short sentence on what the liked films have in common, from labelled values only
-        texts, roles = [], {}
+        texts, roles, used = [], {}, set()
         for f, v, _ in shared:
+            if f in used and f not in ("director", "writer"):
+                continue
+            used.add(f)
             if f in ("director", "writer") and self.label(v):
                 if v in roles:
                     roles[v].append(f)
