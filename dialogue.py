@@ -199,6 +199,7 @@ class Dialogue:
             # a fresh set of preferences replaces the old one; what was seen or shown stays excluded
             room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen, shown=p.shown)
             room.asked, room.explained = set(), False
+            room.last_picks = []   # earlier suggestions belong to the old request
         change = act == "change"
 
         # names the model put in the wrong slot are moved by what the graph says they are
