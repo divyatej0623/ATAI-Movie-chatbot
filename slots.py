@@ -244,6 +244,8 @@ class SlotReader:
                 out[f] = [out[f]]
         if out.get("act") not in ACTS:
             out["act"] = "other"
+        if out["act"] == "accept" and message.rstrip().endswith("?"):
+            out["act"] = "pick_for_me"   # a question about the suggestions asks us to choose
         text = normalize(message)
         words = set(text.split())
 
