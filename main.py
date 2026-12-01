@@ -17,6 +17,9 @@
 #   kg.py, textutils.py  graph loading, label index, helpers
 
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from speakeasypy import Chatroom, EventType, Speakeasy, get_logger
 
@@ -37,6 +40,8 @@ GRAPH_PATHS = [
 ]
 
 logger = get_logger("speakeasy_bot")
+POST_TIMEOUT_S = 15   # how long one attempt to post a reply may take
+POST_TRIES = 3
 
 
 def graph_path() -> str:
@@ -64,6 +69,9 @@ class Agent:
             logger=logger,
         )
 
+        self.workers = {}
+        self.rooms_lock = threading.Lock()
+        self.answer_lock = threading.Lock()
         self.speakeasy.login()
 
         self.speakeasy.register_callback(
@@ -72,10 +80,46 @@ class Agent:
         )
 
     def on_new_message(self, message: str, room: Chatroom):
+        # every room gets its own worker, so a slow network call in one room never holds up the others;
+        # messages within a room are still handled in order
+        with self.rooms_lock:
+            worker = self.workers.get(room.room_id)
+            if worker is None:
+                worker = self.workers[room.room_id] = ThreadPoolExecutor(max_workers=1)
+        worker.submit(self._reply, message, room)
+
+    def _reply(self, message: str, room: Chatroom):
         try:
-            room.post_messages(self.assistant.answer(message, conversation_id=room.room_id))
+            with self.answer_lock:   # the models handle one message at a time
+                reply = self.assistant.answer(message, conversation_id=room.room_id)
         except Exception:
-            logger.exception(f"Room: [{room.room_id}], Reply Failed")
+            logger.exception(f"Room: [{room.room_id}], answering failed")
+            return
+        for attempt in range(1, POST_TRIES + 1):
+            if self._post(room, reply):
+                return
+            logger.warning(f"Room: [{room.room_id}], posting the reply failed (try {attempt} of {POST_TRIES})")
+            time.sleep(2 * attempt)
+        logger.error(f"Room: [{room.room_id}], reply lost after {POST_TRIES} tries: {reply!r}")
+
+    @staticmethod
+    def _post(room, reply):
+        # the client has no timeout of its own, so the call runs in a thread we stop waiting for
+        done = {}
+
+        def send():
+            try:
+                room.post_messages(reply)
+                done["ok"] = True
+            except Exception as exc:
+                done["error"] = exc
+
+        thread = threading.Thread(target=send, daemon=True)
+        thread.start()
+        thread.join(POST_TIMEOUT_S)
+        if "error" in done:
+            logger.warning(f"Posting failed: {done['error']}")
+        return done.get("ok", False)
 
     def listen(self):
         self.speakeasy.start_listening()

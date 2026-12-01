@@ -67,6 +67,8 @@ FIELD_ALIASES = {"genre": "genres", "not_genre": "not_genres", "excluded_genres"
                  "seen_movies": "seen_films", "watched_films": "seen_films", "countries": "country",
                  "production_company": "studio"}
 
+NEGATION_RX = re.compile(r"\b(no|not|without|except|avoid|hate|hated|dislike|disliked|didn ?t|don ?t|do not|did not|"
+                         r"never|nothing with|anything but|isn ?t|wasn ?t)\b", re.I)
 NO_PREF_RX = re.compile(r"\b(you (choose|pick|decide)|i don ?t (know|mind|care)|i do not (mind|care)|"
                         r"doesn ?t matter|does not matter|whatever|surprise me|anything is fine|no preference)\b", re.I)
 OLDER_RX = re.compile(r"\b(older|old ones|classics?|before 2000)\b", re.I)
@@ -220,6 +222,14 @@ class SlotReader:
                 out.pop(f)
         if out.get("act") not in ACTS:
             out["act"] = "other"
+        # exclusions and dislikes need a negation in the user's own words; otherwise the name is a plain preference
+        if not NEGATION_RX.search(message):
+            if out.get("not_people"):
+                out["people"] = list(out.get("people") or []) + out.pop("not_people")
+            out.pop("not_genres", None)
+            if out.get("disliked_films") and not out.get("liked_films") and LIKE_RX.search(message):
+                out["liked_films"] = out.pop("disliked_films")
+            out.pop("disliked_films", None)
         # small, well-known phrasings the model gets wrong now and then
         if NO_PREF_RX.search(message) and out["act"] in ("add", "other", "affirm"):
             out["act"] = "no_preference"
@@ -252,14 +262,16 @@ class SlotReader:
         for f in list(out):
             if f != "act" and out[f] in ("", None, 0, False, [], {}):
                 out.pop(f)
-        if "max_minutes" in out and not re.search(r"\d", message):
+        if "max_minutes" in out and not (re.search(r"\b\d{2,3}\s*(min|mins|minutes|hours?|h)\b", message, re.I)
+                                         and isinstance(out["max_minutes"], int) and out["max_minutes"] > 0):
             out.pop("max_minutes")
         studio = STUDIO_RX.search(message)
         if studio and not out.get("studio"):
             out["studio"] = studio.group(1)
         years = [int(y) for y in re.findall(r"\b(1[89]\d\d|20\d\d)\b", message)]
         for f in ("year_from", "year_to"):
-            if f in out and not (decade or asked_period or any(abs(out[f] - y) <= 1 for y in years)):
+            period_words = asked_period and (OLDER_RX.search(message) or NEWER_RX.search(message))
+            if f in out and not (decade or period_words or any(abs(out[f] - y) <= 1 for y in years)):
                 out.pop(f)
         if not isinstance(out.get("country", ""), str) or not isinstance(out.get("studio", ""), str):
             out.pop("country", None)

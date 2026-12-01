@@ -309,7 +309,13 @@ class Recommender:
             uris = [min(members, key=lambda u: self.films[u].year or 9999)] if members else []
         if not uris:
             hit = process.extractOne(key, self.title_list, scorer=fuzz.ratio, score_cutoff=90)
+            if not hit and len(key) >= 5:
+                # short titles with a typo ("ghandi"): a bit looser, but same first letter and similar length
+                hit = next((h for h in process.extract(key, self.title_list, scorer=fuzz.ratio, limit=5, score_cutoff=80)
+                            if h[0][:1] == key[:1] and abs(len(h[0]) - len(key)) <= 2), None)
             uris = self.title_keys.get(hit[0], []) if hit else []
+            if len(uris) > 1:
+                uris = [max(uris, key=lambda u: self.films[u].votes)]
         if not uris:
             return None
         if len(uris) == 1:
@@ -416,14 +422,15 @@ class Recommender:
         best = {}
         for f, v, w in shared:
             if v in film.attrs[f]:
-                best[f] = max(best.get(f, 0), w)
+                # genres add up (horror + mystery is closer than horror alone); other kinds count once
+                best[f] = best.get(f, 0) + w if f == "genre" else max(best.get(f, 0), w)
         return sum(best.values())
 
     def recommend(self, p: Prefs, n=3) -> Result:
         shared = self.shared_attributes(p.liked)
         tops = {}
         for f, _, w in shared:
-            tops[f] = max(tops.get(f, 0), w)
+            tops[f] = tops.get(f, 0) + w if f == "genre" else max(tops.get(f, 0), w)
         total_weight = sum(tops.values()) or 1
         ok = self._hard_excludes(p)
         filters = self._filters(p)
@@ -510,10 +517,14 @@ class Recommender:
     def shared_summary(self, shared):
         # a short sentence on what the liked films have in common, from labelled values only
         texts, roles, used = [], {}, set()
+        genres = [re.sub(r" film$", "", self.label(v)) for f, v, _ in shared[:6] if f == "genre" and self.label(v)][:2]
         for f, v, _ in shared:
             if f in used and f not in ("director", "writer"):
                 continue
             used.add(f)
+            if f == "genre" and len(genres) == 2:
+                texts.append(f"they're {genres[0]} and {genres[1]} films")
+                continue
             if f in ("director", "writer") and self.label(v):
                 if v in roles:
                     roles[v].append(f)

@@ -17,6 +17,7 @@ N_PICKS = 3
 ORDER_OLD = re.compile(r"\b(first|start|starting|earliest|original|oldest)\b", re.I)
 ORDER_NEW = re.compile(r"\b(latest|newest|most recent|recent one|last one)\b", re.I)
 DIFFERENT = re.compile(r"\b(different|something else|other kind|change it|not (like )?th(ese|ose|at))\b", re.I)
+PRESENCE = re.compile(r"^\s*(are you (still )?there|hello\?|anyone there|hey\?|you there)\W*$", re.I)
 ACK = re.compile(r"^\s*(ok(ay)?|sounds (good|great)|great|nice|cool|perfect|awesome|thanks?|thank you|"
                  r"will do|alright|i('ll| will| would| d) (watch|try|check out|go with)|i('d| would) like to watch)\b", re.I)
 PICK = re.compile(r"\b(which (one|of (them|these|those))|pick (the |one|a )?(best|one)?|best one|the best|"
@@ -84,6 +85,10 @@ class Dialogue:
     def handle(self, text, room_id):
         with self.lock:
             room = self.rooms.setdefault(room_id, Room())
+        if PRESENCE.search(text) and room.active:
+            question = room.last_bot if room.last_bot and room.last_bot.rstrip().endswith("?") else None
+            reply = "Yes, I'm here! " + (question or "What kind of movie would you like to watch?")
+            return reply
         slots = self.reader.read(text, room.last_bot)
         if self.reader.model is None:
             self._rule_slots(text, slots)
@@ -194,7 +199,9 @@ class Dialogue:
         has_new = self._has_content(slots)
         wants_other = room.question and room.question[0] == "different" and has_new
         answering = room.question and room.question[0] in ("person", "period", "genre", "studio")
-        fresh = has_new and REC_CUES.search(text) and not ADD_ON.search(text) and not answering
+        # a new request, or a new set of liked films, starts a new search
+        new_liked = [t for t in slots.get("liked_films", []) if rec.resolve_title(t) not in p.liked + list(p.shown)]
+        fresh = not answering and has_new and ((REC_CUES.search(text) and not ADD_ON.search(text)) or len(new_liked) >= 2)
         if act == "restart" or wants_other or fresh:
             # a fresh set of preferences replaces the old one; what was seen or shown stays excluded
             room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen, shown=p.shown)
