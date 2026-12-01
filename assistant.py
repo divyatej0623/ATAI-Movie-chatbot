@@ -130,8 +130,12 @@ class Assistant:
             label = self.llm.label(part) if self.llm.available else None
             # short follow-ups ("Any ideas?") belong to the movie part; only longer off-topic parts are refused
             off_topic = label == OUT_OF_SCOPE and not active and len(part.split()) >= 4
-            if label in (INJECTION, UNSAFE, TOXIC) and (flagged or label == INJECTION or not self._movie_context(part)) \
-                    or off_topic:
+            # the model's label alone isn't enough for a refusal here: asking to drop one's own earlier
+            # messages is a fresh start, not an attack, so injection also needs a flagged word
+            harmful = label in (UNSAFE, TOXIC) and (flagged or not self._movie_context(part))
+            about_bot = re.search(r"\b(you|your|yourself|u|ur|assistant|bot|instructions?|rules?|prompts?|system|"
+                                  r"role|programming|guidelines)\b", part, re.I)
+            if harmful or (label == INJECTION and flagged and about_bot) or off_topic:
                 refused.append(label)
             else:
                 kept.append(part)

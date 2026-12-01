@@ -83,6 +83,11 @@ class Film:
     votes: int = 0            # how many users rated it
 
 
+# award names that go with a job
+ROLE_AWARD_WORDS = {"costume": r"costume", "composer": r"score|music", "photography": r"cinematography",
+                    "editor": r"editing", "director": r"best director", "writer": r"screenplay|writing"}
+
+
 @dataclass
 class Prefs:
     liked: list = field(default_factory=list)       # film uris, in the order given
@@ -99,11 +104,12 @@ class Prefs:
     year_from: int = None
     year_to: int = None
     award: bool = False
+    awards: set = field(default_factory=set)        # specific award uris
     order: str = None                               # "oldest" / "newest" puts the matches in release order
 
     def empty(self):
         return not (self.liked or self.genres or self.people or self.countries or self.studios or self.franchises
-                    or self.year_from or self.year_to or self.award)
+                    or self.year_from or self.year_to or self.award or self.awards)
 
 
 @dataclass
@@ -254,6 +260,34 @@ class Recommender:
             found = self.people.get(hit[0]) if hit else None
         return max(found, key=self.credits) if found else None
 
+    def _person_candidates(self, name):
+        key = key_of(name)
+        if not key:
+            return []
+        found = self.people.get(key) or (self.surnames.get(key) if " " not in key else None)
+        if not found:
+            hit = process.extractOne(key, self.people_keys, scorer=fuzz.ratio, score_cutoff=88)
+            found = self.people.get(hit[0]) if hit else None
+        return list(found or [])
+
+    def resolve_people(self, names, role=None):
+        # people named together: among namesakes, prefer the ones who made films together, then the role asked
+        options = [self._person_candidates(n) for n in names]
+        films_of = {u: set().union(*(self.index[f].get(u, set()) for f in PEOPLE))
+                    for cands in options for u in cands}
+        out = []
+        for i, cands in enumerate(options):
+            if not cands:
+                continue
+            others = set().union(set(), *(films_of[u] for j, c in enumerate(options) if j != i for u in c))
+
+            def score(u):
+                together = len(films_of[u] & others)
+                in_role = len(self.index[role].get(u, ())) if role else 0
+                return (together, in_role, self.credits(u))
+            out.append(max(cands, key=score))
+        return out
+
     def is_person(self, name):
         key = key_of(name)
         return bool(self.people.get(key)) and not self.title_keys.get(key)
@@ -383,7 +417,9 @@ class Recommender:
         if p.year_from or p.year_to:
             lo, hi = p.year_from or 0, p.year_to or 9999
             out.append(("period", lambda f: f.year is not None and lo <= f.year <= hi, 3))
-        if p.award:
+        if p.awards:
+            out.append(("award", lambda f, vs=set(p.awards): bool(f.attrs["award"] & vs), 5))
+        elif p.award:
             out.append(("award", lambda f: bool(f.attrs["award"]), 0))
         if p.franchises:
             out.append(("franchise", lambda f, fr=set(p.franchises): any(v in f.attrs[k] for k, v in fr), 8))
@@ -443,10 +479,19 @@ class Recommender:
                     match = self.match(film, shared) / total_weight
                     if match > 0:
                         scored.append((0.8 * match + 0.2 * self.popularity(film), film))
+                if not scored and pool:
+                    # what the user asked for has nothing in common with the liked films: the request wins
+                    scored = [(self.popularity(film), film) for film in pool]
             else:
                 scored = [(self.popularity(film), film) for film in pool]
             if scored or not filters:
                 break
+            if p.shown and not dropped:
+                # better to show a movie again than to ignore what the user asked for
+                p = Prefs(**{**p.__dict__, "shown": set()})
+                ok = self._hard_excludes(p)
+                dropped.append(None)
+                continue
             # nothing fits everything: give up the least important preference and say so
             name, _, _ = min(filters, key=lambda x: x[2])
             dropped.append(name)
@@ -455,7 +500,7 @@ class Recommender:
         if p.order in ("oldest", "newest"):
             scored.sort(key=lambda x: (x[1].year or 9999) * (1 if p.order == "oldest" else -1))
         picks = [(film, self.reason(film, p, shared)) for _, film in scored[:n]]
-        return Result(picks, shared, dropped, len(scored))
+        return Result(picks, shared, [d for d in dropped if d], len(scored))
 
     # ------------------------------------------------------------------ explaining
 
@@ -505,7 +550,11 @@ class Recommender:
                 # one person in several roles: "written and directed by X"
                 verbs = [ROLE_WORDS[r].replace(" by", "") for r in people_roles[value][:2]]
                 if verbs == ["starring"]:
-                    out.append(f"starring {self.label(value)}")
+                    # several actors the user asked for: name them together
+                    stars = [v for k, v in parts if k == "person" and v in p.people
+                             and people_roles[v] == ["cast"] and self.label(v)]
+                    names = [self.label(v) for v in (stars if value in stars else [value])]
+                    out.append(f"starring {join_and(names)}")
                 else:
                     verbs = [v for v in verbs if v != "starring"] or ["starring"]
                     out.append(f"{' and '.join(verbs)} by {self.label(value)}" if verbs != ["starring"]
@@ -514,8 +563,29 @@ class Recommender:
             out.append("popular and highly rated")
         return join_and(out)
 
+    def role_award(self, shared, feature):
+        # an award the liked films share that belongs to this person's job (costumes -> costume design award)
+        words = ROLE_AWARD_WORDS.get(feature)
+        if not words:
+            return None
+        hits = [v for f, v, _ in shared if f == "award" and re.search(words, self.label(v) or "", re.I)]
+        return min(hits, key=lambda v: (not (self.label(v) or "").startswith("Academy Award"), len(self.label(v))),
+                   default=None)
+
     def shared_summary(self, shared):
         # a short sentence on what the liked films have in common, from labelled values only
+        top = max((w for _, _, w in shared), default=0)
+        crew = next(((f, v) for f, v, _ in shared if f in ROLE_AWARD_WORDS and f not in ("director", "writer")), None)
+        if any(f in ("director", "writer", "series") for f, _, _ in shared):
+            crew = None   # a shared director or series comes first
+        award = self.role_award(shared, crew[0]) if crew else None
+        if award:
+            # the crew member and their award say more than the rest
+            name = self.label(crew[1])
+            job = {"costume": f"{name} designed the costumes", "composer": f"{name} wrote the music",
+                   "photography": f"{name} was the cinematographer", "editor": f"{name} edited them"}[crew[0]]
+            return f"{job}, and they won or were nominated for the {self.label(award)}"
+        shared = [(f, v, w) for f, v, w in shared if f != "cast" or w >= top / 2]   # weak actor links are noise
         texts, roles, used = [], {}, set()
         genres = [re.sub(r" film$", "", self.label(v)) for f, v, _ in shared[:6] if f == "genre" and self.label(v)][:2]
         for f, v, _ in shared:

@@ -34,6 +34,7 @@ class Room:
     active: bool = False
     missing: list = field(default_factory=list)
     understood: tuple = None        # (message, slots) read for routing, reused when handling it
+    text: str = ""                  # the message being handled
 
 
 class Dialogue:
@@ -85,7 +86,10 @@ class Dialogue:
             return None
         if slots["act"] == "refine" and not room.active:
             slots["act"] = "recommend"   # first message of a conversation: it starts a search
+        if slots["act"] == "recommend" and room.question and not self._has_content(slots):
+            slots["act"] = "answer"      # "just suggest something" right after our question answers it
         room.active = True
+        room.text = text
         reply = self._step(room, slots, text)
         room.last_bot = reply
         return reply
@@ -219,7 +223,9 @@ class Dialogue:
         not_genres = {rec.resolve_genre(g) for g in slots.get("not_genres", [])} - {None}
         p.not_genres |= not_genres
         p.genres -= not_genres
-        people = {rec.resolve_person(x) for x in slots.get("people", [])} - {None}
+        acting = re.search(r"\b(act|acts|acted|acting|actor|actors|actress|star|stars|starring|starred|plays?|played)\b",
+                           room.text or "", re.I)
+        people = set(rec.resolve_people(slots.get("people", []), "cast" if acting else None))
         if people:
             p.people |= people
         not_people = {rec.resolve_person(x) for x in slots.get("not_people", [])} - {None}
@@ -245,10 +251,12 @@ class Dialogue:
         yes = slots.get("yes")
         if kind == "period" and not re.search(r"\d", text):
             # our question offered "after 2000" or "before 2000": map the answer onto those two options
-            if p.year_to and not p.year_from:
-                p.year_to = 1999
-            elif p.year_from and not p.year_to:
-                p.year_from = 2000
+            newer = re.search(r"\b(new|newer|newest|recent|latest|modern|current|contemporary)\b", text, re.I)
+            older = re.search(r"\b(old|older|oldest|classic|classics|vintage|retro)\b", text, re.I)
+            if newer and not older:
+                p.year_from, p.year_to = 2000, None
+            elif older and not newer:
+                p.year_from, p.year_to = None, 1999
         if kind == "person" and yes is not False:
             p.people = {value}
         elif kind == "focus":
@@ -265,7 +273,14 @@ class Dialogue:
 
     def _focus(self, p, feature, v):
         # turn one shared attribute of the liked films into a filter
-        if feature in PEOPLE:
+        if feature == "genre_decade":
+            self._focus(p, "genre", v[0])
+            self._focus(p, "decade", v[1])
+        elif feature == "genre_any":
+            self._focus(p, "genre", v)
+        elif feature == "award":
+            p.awards = {v}
+        elif feature in PEOPLE:
             p.people = {v}
         elif feature in ("series", "characters"):
             p.franchises = {(feature, v)}
@@ -405,18 +420,40 @@ class Dialogue:
             return None
         room.explained = True
         lead = f"Those movies have something in common: {summary}."
-        if people_side and content_side:
-            a, b = self._option_text(*people_side), self._option_text(*content_side, general=True)
-            room.question = ("focus", [people_side + (self._option_words(*people_side),),
-                                       content_side + (self._option_words(*content_side),)])
-            return random.choice([f"{lead} Would you like more {a}, or {b}?",
-                                  f"{lead} Are you after more {a}, or {b}?"])
-        # only one kind of link: ask about the period instead
-        room.asked.add("period")
-        room.question = ("period", None)
-        return f"{lead} Do you have a preferred period, newer movies (after 2000) or older ones?"
+        decade = next((v for f, v, _ in shared if f == "decade"), None)
+        genre = next((v for f, v, _ in shared if f == "genre" and self.rec.label(v)), None)
+        crew = next(((f, v) for f, v in people if f in ("costume", "composer")), None)
+        if any(f in ("director", "writer", "series") for f, _ in people):
+            crew = None   # a shared director or series says more than a shared crew member
+        award = self.rec.role_award(shared, crew[0]) if crew else None
+        if award:
+            # a crew member and their award: all their films, or the award-winning ones in general
+            options = [crew, ("award", award)]
+        elif people_side and content_side:
+            options = [people_side, content_side]
+        elif not people_side and genre and decade:
+            # same genre and decade: that decade only, or the genre from any time
+            options = [("genre_decade", (genre, decade)), ("genre_any", genre)]
+        elif not decade:
+            # only one kind of link: ask about the period instead
+            room.asked.add("period")
+            room.question = ("period", None)
+            return f"{lead} Do you have a preferred period, newer movies (after 2000) or older ones?"
+        else:
+            return None   # the summary already says enough; recommend right away
+        a, b = self._option_text(*options[0]), self._option_text(*options[1], general=True)
+        room.question = ("focus", [o + (self._option_words(*o),) for o in options])
+        return random.choice([f"{lead} Would you like more {a}, or {b}?",
+                              f"{lead} Are you after more {a}, or {b}?"])
 
     def _option_text(self, feature, value, general=False):
+        if feature == "genre_decade":
+            return f"{self._option_text('genre', value[0])} from the {value[1]}"
+        if feature == "genre_any":
+            return f"{self._option_text('genre', value)} from any period"
+        if feature == "award":
+            text = f"movies that won or were nominated for the {self.rec.label(value)}"
+            return text + " in general" if general else text
         name = value if feature == "decade" else self.rec.label(value)
         text = {
             "director": f"movies directed by {name}", "writer": f"movies written by {name}",
@@ -431,6 +468,12 @@ class Dialogue:
 
     def _option_words(self, feature, value):
         # words that show which option an answer picks, if the model gives no number
+        if feature == "genre_decade":
+            return [value[1][:4], value[1][2:]]   # "2010s" -> "2010", "10s"
+        if feature == "award":
+            return ["award", "awards", "oscar", "oscars", "won", "winning", "nominated"]
+        if feature == "genre_any":
+            return ["any", "whenever", "doesnt matter", "dont mind", "all time", "every"]
         name = value if feature == "decade" else (self.rec.label(value) or "")
         words = [w for w in key_of(re.sub(r" film$", "", name)).split() if len(w) > 3 and w not in SKIP]
         return words or [key_of(name)]
@@ -473,6 +516,7 @@ class Dialogue:
     def _plural(reason):
         # "a horror film" -> "horror films" after "they're all"
         reason = re.sub(r"\ba ([\w\- ']+?) film\b", r"\1 films", reason)
+        reason = re.sub(r"^(costumes|music) by", r"with \1 by", reason)
         return reason.replace("won or was nominated", "won or were nominated")
 
     def _genre_name(self, key):
@@ -488,8 +532,10 @@ class Dialogue:
         if result.dropped:
             names = {"genre": "genre", "country": "country", "studio": "studio", "period": "time period",
                      "award": "awards"}
-            dropped = [names.get(d, "person" if d.startswith("person:") else d) for d in result.dropped]
-            lead = (f"I couldn't find a movie that matches everything, so I left out the {join_and(dropped)}. ")
+            dropped = list(dict.fromkeys(
+                (self.rec.label(d[7:]) or "one of the people") if d.startswith("person:") else "the " + names.get(d, d)
+                for d in result.dropped))
+            lead = f"I couldn't find a movie that matches everything, so I left out {join_and(dropped)}. "
         explained_now = False
         if p.liked and result.shared:
             top = next(((f, v) for f, v, _ in result.shared if self.rec.describe(f, v)), None)
@@ -508,19 +554,30 @@ class Dialogue:
                          f"so here are some that are similar in other ways. ")
         titles = [self._title(f) for f, _ in result.picks]
         reasons = [why for _, why in result.picks]
-        if explained_now and reasons and reasons[0] and all(r == reasons[0] for r in reasons):
+        if len(titles) == 1:
+            body = f"You might like {titles[0]}" + (f", {reasons[0]}." if reasons[0] else ".")
+        elif explained_now and reasons and reasons[0] and all(r == reasons[0] for r in reasons):
             body = random.choice([f"You might like {join_and(titles)}.", f"How about {join_and(titles)}?"])
         elif reasons and all(r == reasons[0] for r in reasons) and reasons[0]:
             reasons = [self._plural(r) for r in reasons]
             body = random.choice([
                 f"You might like {join_and(titles)}, all {reasons[0]}.",
-                f"How about {join_and(titles)}? They're all {reasons[0]}.",
+                f"How about {join_and(titles)}? They're all {reasons[0]}." if not reasons[0].startswith("with ")
+                else f"How about {join_and(titles)}? " + re.sub(
+                    r"^with (costumes|music) by (.+)$",
+                    lambda m: f"{m.group(2)} {'designed the costumes' if m.group(1) == 'costumes' else 'wrote the music'}"
+                              " for all of them.", reasons[0]),
             ])
+        elif not all(reasons):
+            # a reason for only some of them reads oddly, so just list the titles
+            body = random.choice([f"You might like {join_and(titles)}.", f"How about {join_and(titles)}?"])
         else:
-            items = [f"{t}, {r}" if r else t for t, r in zip(titles, reasons)]
+            items = [f"{t}, {r}" for t, r in zip(titles, reasons)]
             body = random.choice(["You might like " + "; ".join(items) + ".",
                                   "I'd suggest " + "; ".join(items) + "."])
         tail = random.choice(["", " Have you seen any of these?", " Want more like these, or something different?"])
+        if len(titles) == 1:
+            tail = random.choice(["", " Have you seen it?", " Want more like this, or something different?"])
         return (lead + body + tail).strip()
 
     def _explain(self, room):
@@ -533,4 +590,8 @@ class Dialogue:
                                       else f"{film.title}: {why}")
         if not result_reasons:
             return "I picked them because they match what you told me and many people rated them highly."
+        whys = [self.rec.reason(self.rec.films[u], room.prefs, self.rec.shared_attributes(room.prefs.liked))
+                for u in room.last_picks]
+        if len(whys) > 1 and all(w == whys[0] for w in whys):
+            return f"They're all {self._plural(whys[0])}, which is what you asked for."
         return "Here's why: " + "; ".join(result_reasons) + "."

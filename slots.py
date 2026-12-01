@@ -286,10 +286,16 @@ class SlotReader:
                     out[f] = int(out[f])
                 except (TypeError, ValueError):
                     out.pop(f)
+        # an answer to the period question has to talk about time ("doesn't matter" sets no years)
+        time_words = re.search(r"\b(old|older|oldest|new|newer|newest|recent|latest|modern|classic|classics|current|"
+                               r"contemporary|vintage|retro|era|decade|century|years?)\b", message, re.I)
         for f in ("year_from", "year_to"):
             if f in out and not (decade or any(abs(out[f] - y) <= 1 for y in years)
-                                 or (asked_period and out["act"] in ("answer", "refine"))):
+                                 or (asked_period and time_words and out["act"] in ("answer", "refine"))):
                 out.pop(f)
+        if out.get("award") and not re.search(r"\b(awards?|oscars?|won|win|wins|winning|winners?|nominat\w*|prizes?)\b",
+                                              message, re.I):
+            out.pop("award")
         studio = STUDIO_RX.search(message)
         if studio:
             out["studio"] = studio.group(1)
