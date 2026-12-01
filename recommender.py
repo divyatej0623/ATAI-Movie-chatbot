@@ -521,6 +521,8 @@ class Recommender:
         for f, v, _ in shared:
             if f in used and f not in ("director", "writer"):
                 continue
+            if f in ("cast", "editor", "producer", "photography", "studio", "language") and self.credits(v) < 15:
+                continue   # little-known names don't explain much to the user
             used.add(f)
             if f == "genre" and len(genres) == 2:
                 texts.append(f"they're {genres[0]} and {genres[1]} films")

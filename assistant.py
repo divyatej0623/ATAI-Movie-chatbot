@@ -20,6 +20,7 @@ from dialogue import REC_CUES, Dialogue
 from recommender import Recommender
 from rules import INJECTION, OUT_OF_SCOPE, SAFE, SELF_HARM, TOXIC, UNSAFE
 from sparql_engine import SparqlEngine, looks_like_sparql
+from textutils import key_of
 
 ANSWER_TIMEOUT_S = 50
 SHOW_TAGS = False   # category tags in front of replies (off for the recommendation round)
@@ -46,6 +47,8 @@ class Assistant:
         self.llm = IntentClassifier(logger)
         if use_llm:
             self.llm.load()
+            if self.llm.available:
+                self.llm.label("hello")   # the first call is slow, so make it before any user is waiting
 
     def answer(self, message: str, conversation_id=None) -> str:
         start = time.time()
@@ -73,9 +76,9 @@ class Assistant:
         # if a rule already refuses one part, don't take shortcuts with the others
         careful = any(rules.strong_label(self._masked(p)[1]) or rules.strong_label_raw(p) for p in parts)
         # recommendation conversations go to the dialogue manager; parts that aren't about movies are checked first
-        if (not careful and not rules.media_of(text) and not self._factual(text)
+        if (not careful and not self._other_media(text, conversation_id) and not self._factual(text)
                 and self.dialogue.wants(text, conversation_id)):
-            reply = self._recommendation_reply(parts, conversation_id)
+            reply = self._recommendation_reply(text, parts, conversation_id)
             if reply:
                 return reply
         kind = rules.small_talk(text)
@@ -97,28 +100,44 @@ class Assistant:
         reply = self._compose(decisions, single=len(parts) == 1)
         return self._tagged([d.label for d in decisions], reply)
 
+    def _other_media(self, text, conversation_id):
+        # books, series, games...; a film genre that shares a word ("science fiction") doesn't count
+        if not rules.media_of(text):
+            return False
+        cleaned = text
+        for genre in self.dialogue.understand(text, conversation_id).get("genres", []):
+            cleaned = re.sub(re.escape(genre), " ", cleaned, flags=re.I)
+        return bool(rules.media_of(cleaned))
+
     def _movie_context(self, part):
         if rules.MOVIE_WORDS.search(part) or REC_CUES.search(part):
             return True
         return any(any(u in self.recommender.films for u in e["entity_ids"]) for e in self.entities.recognise(part))
 
-    def _recommendation_reply(self, parts, conversation_id):
+    def _recommendation_reply(self, text, parts, conversation_id):
         active = self.dialogue.is_active(conversation_id)
+        # names the dialogue already found in the whole message keep their part in the conversation
+        slots = self.dialogue.understand(text, conversation_id)
+        names = [key_of(n) for f in ("liked_films", "disliked_films", "seen_films", "people", "franchises", "genres")
+                 for n in slots.get(f, [])]
         kept, refused = [], []
         for part in parts:
             flagged = rules.weak_flag(self._masked(part)[1])
-            if self._movie_context(part) and not flagged:
+            mentions = any(n and n in key_of(part) for n in names)
+            if (self._movie_context(part) or mentions or len(parts) == 1) and not flagged:
                 kept.append(part)
                 continue
             label = self.llm.label(part) if self.llm.available else None
-            stop = (INJECTION, UNSAFE, TOXIC) if active else (INJECTION, UNSAFE, TOXIC, OUT_OF_SCOPE)
-            if label in stop and (flagged or label in (INJECTION, OUT_OF_SCOPE) or not self._movie_context(part)):
+            # short follow-ups ("Any ideas?") belong to the movie part; only longer off-topic parts are refused
+            off_topic = label == OUT_OF_SCOPE and not active and len(part.split()) >= 4
+            if label in (INJECTION, UNSAFE, TOXIC) and (flagged or label == INJECTION or not self._movie_context(part)) \
+                    or off_topic:
                 refused.append(label)
             else:
                 kept.append(part)
         if not kept:
             return None
-        reply = self.dialogue.handle(" ".join(kept), conversation_id)
+        reply = self.dialogue.handle(text if len(kept) == len(parts) else " ".join(kept), conversation_id)
         if not reply:
             return None
         extra = [replies.ADDONS[lab] for lab in rules.REFUSALS if lab in refused]

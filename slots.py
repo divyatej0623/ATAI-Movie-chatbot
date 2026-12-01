@@ -1,8 +1,9 @@
-"""Reads the user's preferences out of one chat message (slot filling).
+"""Understands one chat message in a recommendation conversation (dialogue act + slot filling).
 
-The LLM proposes slots as JSON; the code then checks every name against the graph, so only films, people,
-genres and countries that exist end up in the dialogue state. Without the LLM, a smaller rule-based reader
-takes over.
+The LLM reads the bot's last message and the user's new one and returns JSON: what kind of message it is (the
+act) and which preferences it sets (the slots). The code then checks the result against the message and the graph,
+so only names the user really wrote, and that exist, end up in the dialogue state. Without the LLM a small
+rule-based reader takes over.
 """
 import json
 import os
@@ -11,51 +12,97 @@ import time
 
 from textutils import normalize
 
-MLX_MODELS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "qwen2.5-3b-4bit"),
+MLX_MODELS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "qwen2.5-7b-4bit"),
+              "mlx-community/Qwen2.5-7B-Instruct-4bit",
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "qwen2.5-3b-4bit"),
               "mlx-community/Qwen2.5-3B-Instruct-4bit"]
+if os.environ.get("ATAI_SLOT_MODEL"):
+    MLX_MODELS.insert(0, os.environ["ATAI_SLOT_MODEL"])
 
-ACTS = {"new_request", "add", "change", "restart", "affirm", "deny", "no_preference", "seen_all", "more", "why",
-        "other"}
+ACTS = {"recommend", "refine", "answer", "accept", "pick_for_me", "more", "different", "why", "seen_all",
+        "thanks", "restart", "presence", "question", "other"}
 
-SYSTEM = """You track a user's movie preferences in a recommendation chat.
-Read the bot's previous message and the user's new message. Output ONLY one compact JSON object with the
-fields that the NEW message sets. Leave out every field it does not mention.
+SYSTEM = """You understand one user message in a movie recommendation chat.
+Read the bot's previous message and the user's new message. Output ONLY one compact JSON object. Always give
+"act"; give other fields only when the NEW message sets them.
+
+act, one of:
+- recommend: wants movie suggestions, or tells which movies or kinds of movies they like (a new search)
+- refine: adds or changes a preference for the current suggestions (genre, period, person, country...)
+- answer: answers the bot's question (also "yes", "no", "I don't mind", "you choose")
+- accept: decides to watch one or more of the suggested movies
+- pick_for_me: asks the bot to choose one of the suggested movies
+- more: wants more suggestions like the last ones
+- different: wants something different from the last suggestions, without saying what
+- why: asks why the bot suggested something
+- seen_all: has already seen all suggested movies
+- thanks: thanks the bot or ends the chat, without asking for anything
+- restart: wants to start over
+- presence: checks if the bot is there
+- question: asks a factual question about a movie or person
+- other: anything else
 
 Fields:
-- act: one of new_request, add, change, restart, affirm, deny, no_preference, seen_all, more, why, other
-  (new_request = asks for recommendations; add = adds a preference; change = replaces an earlier preference;
-  restart = wants to start over; affirm/deny = yes/no to the bot's question; no_preference = does not mind or
-  lets the bot choose; seen_all = has seen all suggested films; more = wants more suggestions;
-  why = asks why a film was suggested; other = not about recommendations)
-- liked_films, disliked_films, seen_films: lists of titles exactly as the user wrote them
-- genres, not_genres: lists of genres
-- people, not_people: lists of names (actors, directors, crew)
-- country: a country name
-- studio: a production company
-- year_from, year_to: numbers (a decade like the 80s is 1980 to 1989)
+- liked_films, disliked_films, seen_films: titles exactly as the user wrote them
+- genres, not_genres: genres (a mood counts too: cheer me up = comedy, scary = horror, date night = romance)
+- people, not_people: names of actors, directors or other crew
+- country, studio: one name each
+- year_from, year_to: numbers (the 80s = 1980 to 1989, older = up to 1999, newer = from 2000)
+- order: "oldest" or "newest" when the user wants the first or the latest ones
+- picked: the title, or the position 1, 2 or 3, of a suggested movie the user chose
+- choice: 1 or 2 when the user picks one of two options the bot offered
+- yes: true or false for a yes/no answer
 - max_minutes: a number
-- award: true if the user wants award-winning films
+- award: true if the user wants award-winning movies
 
 Examples:
 Bot: (none)
-User: Can you suggest a western with Clint Eastwood?
-{"act":"new_request","genres":["western"],"people":["Clint Eastwood"]}
-
-Bot: Do you prefer older or newer films?
-User: newer, from after 2010
-{"act":"add","year_from":2011}
-
-Bot: You might like Heat, Collateral and Thief.
-User: I saw Heat already, and I don't want anything with Tom Cruise
-{"act":"add","seen_films":["Heat"],"not_people":["Tom Cruise"]}
-
-Bot: Do you like Meryl Streep?
-User: sure
-{"act":"affirm"}
+User: I watched Heat and Collateral recently, both were great
+{"act":"recommend","liked_films":["Heat","Collateral"]}
 
 Bot: (none)
-User: I loved Amelie and hated Taxi Driver, any ideas?
-{"act":"new_request","liked_films":["Amelie"],"disliked_films":["Taxi Driver"]}"""
+User: something funny with Jim Carrey from the 90s?
+{"act":"recommend","genres":["comedy"],"people":["Jim Carrey"],"year_from":1990,"year_to":1999}
+
+Bot: Do you prefer newer movies or older ones?
+User: older ones
+{"act":"answer","year_to":1999}
+
+Bot: Both are Michael Mann crime films. More of Michael Mann's work, or crime films in general?
+User: his work
+{"act":"answer","choice":1}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: I saw Thief already, and nothing with Tom Cruise please
+{"act":"refine","seen_films":["Thief"],"not_people":["Tom Cruise"]}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: I watched The Insider but I didn't like it
+{"act":"refine","seen_films":["The Insider"],"disliked_films":["The Insider"]}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: let's start over, I want a Spanish horror movie from the 2000s
+{"act":"restart","genres":["horror"],"country":"Spain","year_from":2000,"year_to":2009}
+
+Bot: (none)
+User: show me the earliest Batman movies
+{"act":"recommend","order":"oldest"}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: ok I'll go with the second one
+{"act":"accept","picked":2}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: which of those would you watch first?
+{"act":"pick_for_me"}
+
+Bot: Do you like Meryl Streep?
+User: sure, she is great
+{"act":"answer","yes":true}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: nah, something else
+{"act":"different"}"""
 
 NAME_FIELDS = ("liked_films", "disliked_films", "seen_films", "people", "not_people")
 LIST_FIELDS = NAME_FIELDS + ("genres", "not_genres")
@@ -67,29 +114,25 @@ FIELD_ALIASES = {"genre": "genres", "not_genre": "not_genres", "excluded_genres"
                  "seen_movies": "seen_films", "watched_films": "seen_films", "countries": "country",
                  "production_company": "studio"}
 
+# checks on the model's output, not on phrasings
 NEGATION_RX = re.compile(r"\b(no|not|without|except|avoid|hate|hated|dislike|disliked|didn ?t|don ?t|do not|did not|"
-                         r"never|nothing with|anything but|isn ?t|wasn ?t)\b", re.I)
-NO_PREF_RX = re.compile(r"\b(you (choose|pick|decide)|i don ?t (know|mind|care)|i do not (mind|care)|"
-                        r"doesn ?t matter|does not matter|whatever|surprise me|anything is fine|no preference)\b", re.I)
-OLDER_RX = re.compile(r"\b(older|old ones|classics?|before 2000)\b", re.I)
-NEWER_RX = re.compile(r"\b(newer|new ones|recent|modern|after 2000)\b", re.I)
+                         r"never|nothing with|anything but|isn ?t|wasn ?t|nor)\b", re.I)
+RUNTIME_RX = re.compile(r"\b\d{2,3}\s*(min|mins|minutes|hours?|h)\b", re.I)
 DECADE_RX = re.compile(r"\b(?:(19|20)?(\d)0s|(nineteen|twenty)?\s*(twenties|thirties|forties|fifties|sixties|seventies|"
                        r"eighties|nineties))\b", re.I)
 WORD_DECADES = {"twenties": 2, "thirties": 3, "forties": 4, "fifties": 5, "sixties": 6, "seventies": 7,
                 "eighties": 8, "nineties": 9}
-YES_RX = re.compile(r"^\s*(yes|yeah|yep|sure|ok|okay|of course|definitely|absolutely|i do|sounds good|love (him|her|them))\b", re.I)
-NO_RX = re.compile(r"^\s*(no|nope|not really|nah|i don ?t)\b", re.I)
-SEEN_ALL_RX = re.compile(r"\b(seen|watched|saw) (them all|all of them|all those|those all|every one)\b", re.I)
-MORE_RX = re.compile(r"\b(more|another|other (ones|options|suggestions)|anything else|what else)\b", re.I)
-WHY_RX = re.compile(r"^\s*why\b", re.I)
-RESTART_RX = re.compile(r"\b(start (over|again)|new search|forget (that|everything|all that)|reset)\b", re.I)
-LIKE_RX = re.compile(r"\b(like|liked|love|loved|enjoy|enjoyed|adore|favou?rite|similar to)\b", re.I)
-DISLIKE_RX = re.compile(r"\b(didn ?t|did not|don ?t|do not) (like|enjoy|love)|\b(hated|hate|disliked)\b", re.I)
+LIKE_RX = re.compile(r"\b(like|liked|love|loved|enjoy|enjoyed|adore|favou?rite|fan of|similar to)\b", re.I)
 
-
-GENRE_WORDS = {"animated": ("cartoon", "animat", "anime"), "science fiction": ("sci", "science"),
-               "romance": ("roman", "love stor"), "children s": ("kid", "child", "family"),
-               "comedy": ("comed", "funny", "comic"), "horror": ("horror", "scary"), "documentary": ("documentar",)}
+# the graph's own vocabulary: words people use for genres and well-known studios
+GENRE_WORDS = {"animated": ("cartoon", "animat", "anime", "pixar", "disney"), "science fiction": ("sci", "science"),
+               "romance": ("roman", "love stor", "date"), "children s": ("kid", "child", "family"),
+               "comedy": ("comed", "funny", "comic", "laugh", "cheer", "feel good", "feel-good", "light"),
+               "horror": ("horror", "scary", "scare", "creepy", "spooky"), "documentary": ("documentar",),
+               "thriller": ("thrill", "suspense", "tense"), "drama": ("drama", "cry", "emotional", "sad")}
+STUDIO_RX = re.compile(r"\b(disney|pixar|marvel|dreamworks|ghibli|warner bros|warner|paramount|universal|lionsgate|"
+                       r"a24|miramax|lucasfilm|columbia|metro goldwyn mayer|mgm|20th century fox|illumination|"
+                       r"blumhouse|aardman|laika)\b", re.I)
 
 
 def genre_mentioned(genre, text):
@@ -99,11 +142,6 @@ def genre_mentioned(genre, text):
         return False
     stems = GENRE_WORDS.get(key, ()) + (key[:5],)
     return any(s in text for s in stems)
-
-
-STUDIO_RX = re.compile(r"\b(disney|pixar|marvel|dreamworks|ghibli|warner bros|warner|paramount|universal|lionsgate|"
-                       r"a24|miramax|lucasfilm|columbia|metro goldwyn mayer|mgm|20th century fox|illumination|"
-                       r"blumhouse|aardman|laika)\b", re.I)
 
 
 def decade_of(text):
@@ -122,6 +160,7 @@ class SlotReader:
     def __init__(self, logger, use_llm=True):
         self.logger = logger
         self.model = self.tokenizer = None
+        self.name = None
         if use_llm:
             self._load()
 
@@ -141,17 +180,12 @@ class SlotReader:
                 self.sampler = make_sampler(temp=0.0)
                 self._cache_prefix()
                 self._llm("hi", None)   # the first call is slow, so make it before any user is waiting
+                self.name = name
                 self.logger.info(f"Slot model {name} loaded in {time.time() - start:.1f}s")
                 return
             except Exception as exc:
+                self.model = None
                 self.logger.warning(f"Could not load slot model {name}: {exc}")
-
-    def read(self, message, bot_said=None):
-        out = self._llm(message, bot_said) if self.model is not None else None
-        if out is None:
-            out = {}
-        self._fix(out, message, bot_said)
-        return out
 
     def _cache_prefix(self):
         # the instructions are the same for every message: run them once and keep their key/value cache
@@ -163,6 +197,13 @@ class SlotReader:
         self.model(mx.array(self.prefix_tokens)[None], cache=self.cache)
         mx.eval([c.state for c in self.cache])
         self.prefix_len = self.cache[0].offset
+
+    def read(self, message, bot_said=None):
+        out = self._llm(message, bot_said) if self.model is not None else None
+        if out is None:
+            out = {"act": self.rule_act(message, bot_said)}
+        self._fix(out, message, bot_said)
+        return out
 
     def _llm(self, message, bot_said):
         from mlx_lm import generate
@@ -189,7 +230,7 @@ class SlotReader:
 
     @staticmethod
     def _fix(out, message, bot_said):
-        # the model sometimes uses its own field names or a single value instead of a list
+        # field names and value shapes the model sometimes gets creative with
         for alias, target in FIELD_ALIASES.items():
             if alias in out:
                 value = out.pop(alias)
@@ -198,100 +239,81 @@ class SlotReader:
                     out[target] = list(out.get(target) or []) + value
                 elif target not in out:
                     out[target] = value
-        if isinstance(out.get("year"), (int, str)) and str(out["year"]).isdigit():
-            year = int(out.pop("year"))
-            out.setdefault("year_from", year)
-            out.setdefault("year_to", year)
         for f in LIST_FIELDS:
             if isinstance(out.get(f), str):
                 out[f] = [out[f]]
-        # names only count when the user actually wrote them (the bot's own message is no source)
+        if out.get("act") not in ACTS:
+            out["act"] = "other"
         text = normalize(message)
         words = set(text.split())
+
+        # names only count when the user actually wrote them (the bot's own message is no source)
         for f in LIST_FIELDS:
             values = out.get(f)
             if not isinstance(values, list):
                 out.pop(f, None)
                 continue
-            kept = [str(v) for v in values if normalize(v) and (normalize(v) in text
-                                                                or (f in NAME_FIELDS and normalize(v).split()[-1] in words)
-                                                                or (f in ("genres", "not_genres") and genre_mentioned(v, text)))]
+            kept = [str(v) for v in values if normalize(v) and (
+                normalize(v) in text
+                or (f in NAME_FIELDS and normalize(v).split()[-1] in words)
+                or (f in ("genres", "not_genres") and genre_mentioned(v, text)))]
             if kept:
                 out[f] = kept
             else:
                 out.pop(f)
-        if out.get("act") not in ACTS:
-            out["act"] = "other"
-        # exclusions and dislikes need a negation in the user's own words; otherwise the name is a plain preference
+        # an exclusion or a dislike needs a negation in the user's own words
         if not NEGATION_RX.search(message):
             if out.get("not_people"):
                 out["people"] = list(out.get("people") or []) + out.pop("not_people")
             out.pop("not_genres", None)
-            if out.get("disliked_films") and not out.get("liked_films") and LIKE_RX.search(message):
-                out["liked_films"] = out.pop("disliked_films")
+            if out.get("disliked_films") and LIKE_RX.search(message):
+                out["liked_films"] = list(out.get("liked_films") or []) + out.pop("disliked_films")
             out.pop("disliked_films", None)
-        # small, well-known phrasings the model gets wrong now and then
-        if NO_PREF_RX.search(message) and out["act"] in ("add", "other", "affirm"):
-            out["act"] = "no_preference"
-        # acts the model copies from the bot's own question ("Want more like these?") need the user's words too
-        if out["act"] == "more" and not MORE_RX.search(message):
-            out["act"] = "add"
-        if out["act"] == "why" and not re.search(r"\bwhy\b", message, re.I):
-            out["act"] = "add"
-        if RESTART_RX.search(message):
-            out["act"] = "restart"
-        if SEEN_ALL_RX.search(message):
-            out["act"] = "seen_all"
-        asked_period = bot_said and re.search(r"\b(older|newer|decade|period|era)\b", bot_said, re.I)
-        if asked_period and OLDER_RX.search(message) and not NEWER_RX.search(message):
-            out.pop("year_from", None)
-            out["year_to"] = 1999
-        elif asked_period and NEWER_RX.search(message) and not OLDER_RX.search(message):
-            out.pop("year_to", None)
-            out["year_from"] = 2000
+        # numbers: a running time needs minutes or hours in the message; years need a year, a decade, or an
+        # answer to the bot's own question about the period
+        if "max_minutes" in out and not RUNTIME_RX.search(message):
+            out.pop("max_minutes")
         decade = decade_of(message)
         if decade:
             out["year_from"], out["year_to"] = decade
-        for f in ("year_from", "year_to", "max_minutes"):
+        asked_period = bot_said and re.search(r"\b(older|newer|recent|decade|period|era|classic)\b", bot_said, re.I)
+        years = [int(y) for y in re.findall(r"\b(1[89]\d\d|20\d\d)\b", message)]
+        for f in ("year_from", "year_to", "max_minutes", "choice"):
             if f in out:
                 try:
                     out[f] = int(out[f])
                 except (TypeError, ValueError):
                     out.pop(f)
-        # the model sometimes fills fields with empty placeholders; a year must also appear in the message
-        for f in list(out):
-            if f != "act" and out[f] in ("", None, 0, False, [], {}):
-                out.pop(f)
-        if "max_minutes" in out and not (re.search(r"\b\d{2,3}\s*(min|mins|minutes|hours?|h)\b", message, re.I)
-                                         and isinstance(out["max_minutes"], int) and out["max_minutes"] > 0):
-            out.pop("max_minutes")
-        studio = STUDIO_RX.search(message)
-        if studio and not out.get("studio"):
-            out["studio"] = studio.group(1)
-        years = [int(y) for y in re.findall(r"\b(1[89]\d\d|20\d\d)\b", message)]
         for f in ("year_from", "year_to"):
-            period_words = asked_period and (OLDER_RX.search(message) or NEWER_RX.search(message))
-            if f in out and not (decade or period_words or any(abs(out[f] - y) <= 1 for y in years)):
+            if f in out and not (decade or any(abs(out[f] - y) <= 1 for y in years)
+                                 or (asked_period and out["act"] in ("answer", "refine"))):
                 out.pop(f)
-        if not isinstance(out.get("country", ""), str) or not isinstance(out.get("studio", ""), str):
-            out.pop("country", None)
-            out.pop("studio", None)
+        studio = STUDIO_RX.search(message)
+        if studio:
+            out["studio"] = studio.group(1)
+        elif out.get("studio") and normalize(out["studio"]) not in text:
+            out.pop("studio")
+        if out.get("country") and not isinstance(out["country"], str):
+            out.pop("country")
+        if out.get("order") not in (None, "oldest", "newest"):
+            out.pop("order")
+        # empty placeholders mean "not set"
+        for f in list(out):
+            if f != "act" and out[f] in ("", None, [], {}):
+                out.pop(f)
 
     @staticmethod
-    def rule_act(message):
-        # used when there's no model: a rough guess at what the message does
-        if RESTART_RX.search(message):
-            return "restart"
-        if SEEN_ALL_RX.search(message):
-            return "seen_all"
-        if WHY_RX.search(message):
+    def rule_act(message, bot_said=None):
+        # only used when no model could be loaded: a rough guess at what the message does
+        m = message.lower()
+        if re.search(r"\b(recommend|suggest|what should i watch|something like|movies? like)\b", m):
+            return "recommend"
+        if re.search(r"\bwhy\b", m):
             return "why"
-        if NO_PREF_RX.search(message):
-            return "no_preference"
-        if YES_RX.search(message):
-            return "affirm"
-        if NO_RX.search(message):
-            return "deny"
-        if MORE_RX.search(message):
+        if re.search(r"\b(more|another)\b", m):
             return "more"
-        return "add"
+        if re.search(r"\b(thanks|thank you)\b", m):
+            return "thanks"
+        if bot_said and bot_said.rstrip().endswith("?"):
+            return "answer"
+        return "refine"
