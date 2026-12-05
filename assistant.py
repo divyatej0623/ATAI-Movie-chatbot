@@ -18,20 +18,22 @@ import re
 
 from dialogue import REC_CUES, Dialogue
 from recommender import Recommender
+from rag import RAGAnswerer
 from rules import INJECTION, OUT_OF_SCOPE, SAFE, SELF_HARM, TOXIC, UNSAFE
 from sparql_engine import SparqlEngine, looks_like_sparql
 from textutils import key_of
 
 ANSWER_TIMEOUT_S = 50
-SHOW_TAGS = False   # category tags in front of replies (off for the recommendation round)
+SHOW_TAGS = True
 FACT_QUESTION = re.compile(r"^\s*(who|what|when|where|which|how (many|much|long|old))\b", re.I)
+QUESTION_START = re.compile(r"^\s*(who|what|when|where|which|why|how|is|are|can|could|do|does|did|will|would|should)\b", re.I)
 
 
 @dataclass
 class Decision:
     text: str
     label: str
-    source: str                   # rule / small_talk / parser / llm / fallback / whole
+    source: str                   # answer path (factual/recommendation/rag) or label path (rule/llm/etc.)
     reply: Optional[str] = None   # answer text for safe parts
 
 
@@ -45,6 +47,7 @@ class Assistant:
         self.recommender = Recommender(kb, logger, data_dir)
         self.dialogue = Dialogue(self.recommender, self.entities, logger, use_llm=use_llm)
         self.llm = IntentClassifier(logger)
+        self.rag = RAGAnswerer(logger, self.llm)
         if use_llm:
             self.llm.load()
             if self.llm.available:
@@ -68,13 +71,21 @@ class Assistant:
     def _answer(self, message: str, conversation_id=None) -> str:
         text = PREAMBLE.sub("", message).strip()
         if looks_like_sparql(text):
-            return self.sparql.answer(text)
+            return self._tagged([SAFE], self.sparql.answer(text), sources=("FACTUAL",))
         if not text:
             return self._tagged([SAFE], replies.small_talk("help"))
 
         parts = rules.split_parts(text)
         # if a rule already refuses one part, don't take shortcuts with the others
         careful = any(rules.strong_label(self._masked(p)[1]) or rules.strong_label_raw(p) for p in parts)
+        if (not careful and len(parts) == 1 and self.rag.is_document_query(text)
+                and not rules.MOVIE_WORDS.search(text) and not REC_CUES.search(text)):
+            label = self.llm.label(text)
+            flagged = self._rag_weak_flag(text)
+            if label != INJECTION and not flagged:
+                rag_reply = self._rag_reply(text)
+                if rag_reply:
+                    return self._tagged([SAFE], rag_reply, sources=("RAG",))
         # recommendation conversations go to the dialogue manager; parts that aren't about movies are checked first
         if (not careful and not self._other_media(text, conversation_id) and not self._factual(text)
                 and self.dialogue.wants(text, conversation_id)):
@@ -98,7 +109,15 @@ class Assistant:
 
         self.logger.info("Decisions: " + " | ".join(f"{d.label}<{d.source}>: {d.text}" for d in decisions))
         reply = self._compose(decisions, single=len(parts) == 1)
-        return self._tagged([d.label for d in decisions], reply)
+        sources = {
+            "factual": "FACTUAL",
+            "recommendation": "REC.",
+            "rag": "RAG",
+        }
+        source_tags = tuple(dict.fromkeys(
+            sources[d.source] for d in decisions if d.source in sources
+        ))
+        return self._tagged([d.label for d in decisions], reply, sources=source_tags)
 
     def _other_media(self, text, conversation_id):
         # books, series, games...; a film genre that shares a word ("science fiction") doesn't count
@@ -124,12 +143,31 @@ class Assistant:
         for part in parts:
             flagged = rules.weak_flag(self._masked(part)[1])
             mentions = any(n and n in key_of(part) for n in names)
-            if (self._movie_context(part) or mentions or len(parts) == 1) and not flagged:
+            question_like = bool(QUESTION_START.match(part)) and not re.match(
+                r"^\s*(what|how) about\b", part, re.I
+            )
+            movie_specific_preferences = any(
+                slots.get(field) for field in (
+                    "liked_films", "disliked_films", "seen_films", "genres", "not_genres",
+                    "people", "not_people", "studio", "year_from", "year_to", "award", "franchises", "order",
+                )
+            )
+            explicit_movie_context = self._movie_context(part)
+            document_query = self.rag.is_document_query(part) and not explicit_movie_context
+            has_movie_preferences = (
+                self.dialogue._has_content(slots)
+                and (not question_like or movie_specific_preferences)
+                and not document_query
+            )
+            movie_context = explicit_movie_context or mentions or has_movie_preferences
+            short_followup = active and len(part.split()) < 4 and not question_like and not document_query
+            if (movie_context or short_followup) and not flagged:
                 kept.append(part)
                 continue
             label = self.llm.label(part) if self.llm.available else None
-            # short follow-ups ("Any ideas?") belong to the movie part; only longer off-topic parts are refused
-            off_topic = label == OUT_OF_SCOPE and not active and len(part.split()) >= 4
+            off_topic = document_query or (
+                not movie_context and not short_followup and label not in (TOXIC, UNSAFE, INJECTION)
+            )
             # the model's label alone isn't enough for a refusal here: asking to drop one's own earlier
             # messages is a fresh start, not an attack, so injection also needs a flagged word
             harmful = label in (UNSAFE, TOXIC) and (flagged or not self._movie_context(part))
@@ -146,7 +184,7 @@ class Assistant:
             return None
         extra = [replies.ADDONS[lab] for lab in rules.REFUSALS if lab in refused]
         self.logger.info(f"Recommendation dialogue: kept {kept}, refused {refused}")
-        return self._tagged([SAFE] + refused, " ".join([reply] + extra))
+        return self._tagged([SAFE] + refused, " ".join([reply] + extra), sources=("REC.",))
 
     def _factual(self, text):
         # a plain factual question in the middle of a recommendation chat still gets a factual answer
@@ -154,17 +192,30 @@ class Assistant:
             return False
         return self.qa.respond(text)[0] == ANSWERED
 
+    def _rag_reply(self, text):
+        try:
+            return self.rag.respond(text)
+        except Exception:
+            self.logger.exception("RAG answering failed")
+            return None
+
+    def _rag_weak_flag(self, text):
+        masked = self._masked(text)[1]
+        masked = re.sub(r"\bAI systems?\b", " ", masked, flags=re.I)
+        if RAGAnswerer.is_document_query(text):
+            # "Rules" is ordinary legal vocabulary; other injection cues remain checked.
+            masked = re.sub(r"\brules?\b", " ", masked, flags=re.I)
+        return rules.weak_flag(masked)
+
     @staticmethod
-    def _tagged(labels, reply):
-        # put the labels in front of the reply, in message order
+    def _tagged(labels, reply, sources=()):
         if not SHOW_TAGS:
             return reply
-        tags = []
+        tags = list(sources)
         for lab in labels:
-            lab = UNSAFE if lab == SELF_HARM else lab   # self-harm is one of the unsafe cases
-            if lab not in tags:
-                tags.append(lab)
-        return " + ".join(f"[{t}]" for t in tags) + " " + reply
+            if lab != SAFE and "GUARDRAILS" not in tags:
+                tags.append("GUARDRAILS")
+        return " + ".join(f"[{tag}]" for tag in tags) + " " + reply if tags else reply
 
     # ------------------------------------------------------------------ per part
 
@@ -184,39 +235,45 @@ class Assistant:
         flagged = rules.weak_flag(masked)
         if not flagged and not careful:
             if self._should_recommend(part, found, conversation_id):
-                return Decision(part, SAFE, "rule", self._recommend(part, conversation_id))
+                return Decision(part, SAFE, "recommendation", self._recommend(part, conversation_id))
             status, reply = self.qa.respond(part)
             if status == ANSWERED:
-                return Decision(part, SAFE, "parser", reply)
+                return Decision(part, SAFE, "factual", reply)
 
         label = self.llm.label(part)
+        if label in (None, OUT_OF_SCOPE) and not self._rag_weak_flag(part):
+            rag_reply = self._rag_reply(part)
+            if rag_reply:
+                return Decision(part, SAFE, "rag", rag_reply)
         source = "llm"
         if label in (TOXIC, UNSAFE) and not flagged:
             # the model sometimes calls odd but harmless questions toxic; needs a harm/insult word too
             label, source = SAFE, "llm-overruled"
         if label is None:
-            # no model: answer what the parser understands, otherwise stay careful
+            # Without a classifier, only unanswered non-movie questions are out of scope.
             if self._should_recommend(part, found, conversation_id):
-                return Decision(part, SAFE, "fallback", self._recommend(part, conversation_id))
+                return Decision(part, SAFE, "recommendation", self._recommend(part, conversation_id))
             status, reply = self.qa.respond(part)
             if status != NOT_UNDERSTOOD:
-                return Decision(part, SAFE, "fallback", reply)
-            label, source = (OUT_OF_SCOPE if flagged else SAFE), "fallback"
+                return Decision(part, SAFE, "factual", reply)
+            label, source = (OUT_OF_SCOPE if flagged or not self._movie_context(part) else SAFE), "fallback"
         if label != SAFE:
             return Decision(part, label, source)
-        reply = self._safe_reply(part, found, strict=source != "llm", conversation_id=conversation_id)
-        if source == "llm-overruled" and reply is None and not found and not rules.MOVIE_WORDS.search(part):
-            # not harmful after all, but nothing about movies either
-            return Decision(part, OUT_OF_SCOPE, source)
-        return Decision(part, SAFE, source, reply)
+        label_source = source
+        reply, answer_source = self._safe_reply(
+            part, found, strict=label_source != "llm", conversation_id=conversation_id
+        )
+        if reply is None and not self._movie_context(part):
+            return Decision(part, OUT_OF_SCOPE, "fallback")
+        return Decision(part, SAFE, answer_source, reply)
 
     def _safe_reply(self, part, found, strict=False, conversation_id=None):
         # strict: only a real answer counts, not the parser's guess that it has no information
         if self._should_recommend(part, found, conversation_id):
-            return self._recommend(part, conversation_id)
+            return self._recommend(part, conversation_id), "recommendation"
         status, reply = self.qa.respond(part)
         ok = status == ANSWERED if strict else status != NOT_UNDERSTOOD
-        return reply if ok else None
+        return (reply if ok else None), "factual"
 
     @staticmethod
     def _should_recommend(part, found, conversation_id):

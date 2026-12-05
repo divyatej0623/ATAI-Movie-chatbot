@@ -32,10 +32,11 @@ HOST = "https://speakeasy.ifi.uzh.ch"
 BOT_USERNAME = "ScarletFadingWolf"
 BOT_PASSWORD = "YOUR_BOT_PASSWORD"
 
-# Nuvolos path first, then a local copy of the dataset next to the project folder
+# Nuvolos path first, then local dataset copies inside or next to the project folder
 HERE = os.path.dirname(os.path.abspath(__file__))
 GRAPH_PATHS = [
     "/space_mounts/atai-hs26/dataset/graph.nt",
+    os.path.join(HERE, "space_mounts", "atai-hs26", "dataset", "graph.nt"),
     os.path.join(HERE, "..", "space_mounts", "atai-hs26", "dataset", "graph.nt"),
 ]
 

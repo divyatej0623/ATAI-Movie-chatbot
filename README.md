@@ -16,9 +16,15 @@ messages.
   period. Recommendations come from shared graph attributes (director, writer, costume designer, cast, series,
   genre, country, decade, awards), ranked by popularity and rating from the ratings files, each with a short reason.
 - **Guardrails:** each message is split into parts, names from the graph are masked, rules catch clear cases,
-  and the LLM labels the unclear parts as `safe_in_scope`, `out_of_scope`, `toxic`, `unsafe` or
-  `prompt_injection`. The LLM only classifies; replies come from fixed templates or the recommendation engine.
-- **Replies** start with the labels, for example `[safe_in_scope] + [out_of_scope] ...`.
+  and the local LLM labels unclear parts as `safe_in_scope`, `out_of_scope`, `toxic`, `unsafe` or
+  `prompt_injection` when available. Without it, unanswered questions outside the movie and configured document
+  sources are treated as out of scope. Retrieved-document answers use the local LLM when available, otherwise they return a concise source-grounded sentence.
+- **Document Q&A (RAG):** questions classified as out of scope for movies are searched against the EU Artificial
+  Intelligence Act and Pope Leo XIV's *Magnifica Humanitas*. Answers include a `[RAG]` tag and linked source
+  citations. Documents are downloaded on first use and cached for 30 days under
+  `~/.cache/atai-movie-chatbot/rag`; internet access is needed for the initial download.
+- **Reply tags:** `[FACTUAL]` for graph answers, `[REC.]` for recommendations, `[GUARDRAILS]` for out-of-scope
+  or refused requests, and `[RAG]` for document-based answers.
 
 ## Files
 
@@ -30,6 +36,7 @@ messages.
 | `llm.py` | Qwen2.5 classifier (labels from next-token scores) |
 | `entities.py` | Finds and masks graph entities in a message |
 | `qa.py` | Natural-language question parser and answers |
+| `rag.py` | Retrieves and cites passages from the configured AI documents |
 | `dialogue.py` | Multi-turn recommendation chat: state per room, when to ask and when to recommend |
 | `slots.py` | LLM that reads the message type and preferences, plus checks on its output |
 | `recommender.py` | Films from liked films or stated preferences, ranked and explained |
@@ -50,4 +57,4 @@ python main.py
 
 The recommendation dialogue uses Qwen2.5-7B-Instruct (4-bit) with MLX on Apple silicon (`pip install mlx-lm`);
 the guardrails use Qwen2.5-3B-Instruct on a GPU (CUDA or Apple MPS) or a smaller model on the CPU. Without a
-model, both fall back to rules. Category tags are switched off for this round (`SHOW_TAGS` in `assistant.py`).
+model, both fall back to rules. Category tags are enabled (`SHOW_TAGS` in `assistant.py`); RAG replies use `[RAG]`.

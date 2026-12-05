@@ -16,6 +16,7 @@ from rules import INJECTION, OUT_OF_SCOPE, SAFE, TOXIC, UNSAFE
 MODELS_GPU = ["Qwen/Qwen2.5-3B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"]
 MODELS_CPU = ["Qwen/Qwen2.5-1.5B-Instruct"]
 LLM_CALL_TIMEOUT_S = 20
+LLM_GENERATION_TIMEOUT_S = 20
 
 DIGIT_LABELS = {"1": SAFE, "2": OUT_OF_SCOPE, "3": TOXIC, "4": UNSAFE, "5": INJECTION}
 
@@ -130,3 +131,38 @@ class IntentClassifier:
         except Exception:
             self.logger.exception("LLM labeling failed")
             return None
+
+    def generate(self, system_prompt: str, user_prompt: str):
+        if not self.available:
+            return None
+        try:
+            return run_with_timeout(
+                lambda: self._generate_now(system_prompt, user_prompt),
+                LLM_GENERATION_TIMEOUT_S,
+            )
+        except Exception:
+            self.logger.exception("LLM answer generation failed")
+            return None
+
+    def _generate_now(self, system_prompt: str, user_prompt: str):
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        input_ids = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        ).to(self.device)
+        with self._lock, self._torch.inference_mode():
+            output = self.model.generate(
+                input_ids,
+                max_new_tokens=64,
+                do_sample=False,
+                pad_token_id=self.tokenizer.eos_token_id,
+            )
+        return self.tokenizer.decode(
+            output[0, input_ids.shape[-1]:],
+            skip_special_tokens=True,
+        ).strip()
