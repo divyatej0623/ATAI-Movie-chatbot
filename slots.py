@@ -170,6 +170,7 @@ class SlotReader:
         self.logger = logger
         self.model = self.tokenizer = None
         self.name = None
+        self.text_caches = {}   # system prompt -> (tokens, key/value cache, length) for complete()
         if use_llm:
             self._load()
 
@@ -234,6 +235,37 @@ class SlotReader:
             return out if isinstance(out, dict) else None
         except json.JSONDecodeError:
             return None
+
+    def complete(self, system, user, max_tokens=160):
+        # free text from the same model (used for RAG answers); the slot prompt cache is not touched
+        if self.model is None:
+            return None
+        import mlx.core as mx
+        from mlx_lm import generate
+        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
+        start = time.time()
+        if system not in self.text_caches:
+            # the fixed instructions are run once and their key/value cache is kept, as for the slot prompt
+            prefix = self.tokenizer.encode(self.tokenizer.apply_chat_template(
+                [{"role": "system", "content": system}], tokenize=False))
+            cache = make_prompt_cache(self.model)
+            self.model(mx.array(prefix)[None], cache=cache)
+            mx.eval([c.state for c in cache])
+            self.text_caches[system] = (prefix, cache, cache[0].offset)
+        prefix, cache, prefix_len = self.text_caches[system]
+        tokens = self.tokenizer.encode(self.tokenizer.apply_chat_template(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            add_generation_prompt=True, tokenize=False))
+        try:
+            if tokens[:len(prefix)] == prefix:
+                out = generate(self.model, self.tokenizer, prompt=tokens[len(prefix):], max_tokens=max_tokens,
+                               sampler=self.sampler, prompt_cache=cache)
+            else:
+                out = generate(self.model, self.tokenizer, prompt=tokens, max_tokens=max_tokens, sampler=self.sampler)
+        finally:
+            trim_prompt_cache(cache, cache[0].offset - prefix_len)
+        self.logger.info(f"LLM text ({time.time() - start:.2f}s)")
+        return out.strip()
 
     def _generate(self, prompt, **kwargs):
         # stop as soon as the JSON object is closed, instead of letting the model list every empty field

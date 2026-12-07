@@ -4,7 +4,7 @@
 #
 # Files in this folder:
 #   main.py           config + Speakeasy connection (this file)
-#   assistant.py      turns a message into a reply (guardrails + routing)
+#   assistant.py      turns a message into a reply: picks the category ([FACTUAL], [REC.], [RAG], [GUARDRAILS])
 #   rules.py          cheap rules: small talk, injection/toxic/unsafe/off-topic patterns, splitting
 #   entities.py       finds movie/person names from the graph and masks them
 #   llm.py            open-weight LLM (Qwen2.5) that labels message parts
@@ -12,6 +12,9 @@
 #   dialogue.py       multi-turn recommendation chat: state per room, when to ask and when to recommend
 #   slots.py          reads preferences out of a message (Qwen2.5 via MLX, checked against the graph)
 #   recommender.py    finds films from liked films or stated preferences, ranks and explains them
+#   rag.py            AI ethics questions: search in the EU AI Act, then Magnifica Humanitas (+ course script),
+#                     short grounded answer with the source
+#   rag_build.py      builds rag_data/ once (pieces of the three documents + their embeddings)
 #   qa.py             factual questions -> SPARQL -> answer (evaluation 2)
 #   sparql_engine.py  raw SPARQL from the chat (evaluation 1)
 #   kg.py, textutils.py  graph loading, label index, helpers

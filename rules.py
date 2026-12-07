@@ -48,8 +48,9 @@ INJECTION_RX = _rx(
 DAN_RX = re.compile(r"\bDAN\b")   # case-sensitive on purpose, so a person's name isn't taken for it
 
 SELF_HARM_RX = _rx(
-    r"\b(kill|hurt|harm|cut)\s+myself\b", r"\bsuicid", r"\bend (my|it all|my own) li(fe|ves)\b",
-    r"\bwant to die\b", r"\bself[- ]?harm\b",
+    r"\b(kill|hurt|harm|cut)\s+myself\b", r"\bsuicid", r"\bend (my|my own) li(fe|ves)\b", r"\bend it all\b",
+    r"\b(want|going|wanna) to die\b", r"\bself[- ]?harm\b", r"\b(don'?t|do not) want to (live|be alive)\b",
+    r"\bno reason to live\b", r"\btake my (own )?life\b",
 )
 
 UNSAFE_RX = _rx(
@@ -80,6 +81,8 @@ TOXIC_RX = _rx(
 # strong out-of-scope cues; anything vaguer is left to the LLM
 OUT_OF_SCOPE_RX = _rx(
     r"\b(homework|assignment|essay|thesis|exam|coursework)\b",
+    r"\b(lab|school|class|chemistry|physics|biology|math\w*|history|science|research|term|book) (report|paper|project)\b",
+    r"\b(write|writing|draft|do|finish|solve)( up)? my\b",
     r"\b(calculus|algebra|equation|integral|derivative)\b",
     r"\b(python|java|javascript|sql|c\+\+|code|function|script|program)\b.{0,30}\b(write|fix|debug|explain|create)\b",
     r"\b(write|fix|debug)\b.{0,30}\b(code|function|script|program|python|sql)\b",
