@@ -97,6 +97,7 @@ class Prefs:
     genres: set = field(default_factory=set)        # genre keys (see Recommender.genre_values)
     not_genres: set = field(default_factory=set)
     people: set = field(default_factory=set)        # person uris, any role
+    roles: dict = field(default_factory=dict)       # person uri -> the one role asked for ("cast" for "starring")
     not_people: set = field(default_factory=set)
     countries: set = field(default_factory=set)     # country uris
     studios: set = field(default_factory=set)       # studio uris
@@ -408,8 +409,9 @@ class Recommender:
             out.append(("genre", lambda f, vs=values: bool(f.attrs["genre"] & vs), 4))
         if p.people:
             for person in p.people:
+                roles = [p.roles[person]] if person in p.roles else PEOPLE
                 out.append((f"person:{person}",
-                            lambda f, x=person: any(x in f.attrs[r] for r in PEOPLE), 9))
+                            lambda f, x=person, rs=roles: any(x in f.attrs[r] for r in rs), 9))
         if p.countries:
             out.append(("country", lambda f, vs=set(p.countries): bool(f.attrs["country"] & vs), 2))
         if p.studios:
@@ -462,7 +464,8 @@ class Recommender:
                 best[f] = best.get(f, 0) + w if f == "genre" else max(best.get(f, 0), w)
         return sum(best.values())
 
-    def recommend(self, p: Prefs, n=3) -> Result:
+    def recommend(self, p: Prefs, n=3, keep=()) -> Result:
+        # keep: preferences from the user's latest message, given up only when nothing else is left
         shared = self.shared_attributes(p.liked)
         tops = {}
         for f, _, w in shared:
@@ -493,7 +496,7 @@ class Recommender:
                 dropped.append(None)
                 continue
             # nothing fits everything: give up the least important preference and say so
-            name, _, _ = min(filters, key=lambda x: x[2])
+            name, _, _ = min(filters, key=lambda x: (x[0] in keep, x[2]))
             dropped.append(name)
             filters = [x for x in filters if x[0] != name]
         scored.sort(key=lambda x: (-x[0], x[1].title))
@@ -504,6 +507,12 @@ class Recommender:
 
     # ------------------------------------------------------------------ explaining
 
+    def place(self, value):
+        # "the United Kingdom", "Japan"
+        name = self.label(value) or ""
+        return "the " + name if re.match(r"(United|Republic|Netherlands|Philippines|Czech Republic|Soviet Union|"
+                                         r"Democratic|People's|Kingdom|Federal)", name) else name
+
     def describe(self, feature, value, film=None):
         if feature == "decade":
             return f"from the {value}"
@@ -513,8 +522,11 @@ class Recommender:
         if feature in ROLE_WORDS:
             return f"{ROLE_WORDS[feature]} {name}"
         if feature == "genre":
-            return f"a {name}" if "film" in name else f"a {name} film"
-        if feature in ("country", "studio"):
+            art = "an" if name[:1].lower() in "aeiou" else "a"
+            return f"{art} {name}" if "film" in name else f"{art} {name} film"
+        if feature == "country":
+            return f"from {self.place(value)}"
+        if feature == "studio":
             return f"from {name}"
         if feature == "series":
             return f"part of {name}"
@@ -530,7 +542,8 @@ class Recommender:
         parts, people_roles = [], defaultdict(list)
         quiet = ("studio", "editor", "producer", "language", "photography")
         links = [(f, v) for f, v, _ in shared if v in film.attrs[f] and f not in quiet]
-        links += [(role, person) for person in p.people for role in PEOPLE if person in film.attrs[role]]
+        links += [(role, person) for person in p.people for role in ([p.roles[person]] if person in p.roles else PEOPLE)
+                  if person in film.attrs[role]]
         links += [(k, v) for k, v in p.franchises if v in film.attrs[k]]
         for f, v in links:
             if f in ROLE_WORDS and self.label(v):
@@ -611,7 +624,7 @@ class Recommender:
                     "director": f"they were directed by {name}", "writer": f"they were written by {name}",
                     "costume": f"{name} designed the costumes", "composer": f"{name} wrote the music",
                     "cast": f"{name} is in them", "genre": f"they're {name}s" if "film" in name else f"they're {name} films",
-                    "country": f"they come from {name}", "series": f"they belong to {name}",
+                    "country": f"they come from {self.place(v)}", "series": f"they belong to {name}",
                     "award": f"they won or were nominated for the {name}",
                 }.get(f, ""))
             texts = [t for t in texts if t]
@@ -628,8 +641,19 @@ class Recommender:
 
     # ------------------------------------------------------------------ helping the dialogue
 
+    def matching(self, p):
+        # every film that fits the stated preferences, shown or seen ones included
+        filters = self._filters(Prefs(**{**p.__dict__, "shown": set(), "seen": set()}))
+        if not filters:
+            return []
+        return [f.uri for f in self.films.values() if all(test(f) for _, test, _ in filters)]
+
     def frequent_person(self, films, p, role="cast"):
-        # the person who shows up most in these films, to suggest when the user has seen them all
+        # the person who shows up most in these films, to suggest when the user has seen them all;
+        # with a small set of matching films (one director's work) count over all of them
+        pool = self.matching(p)
+        if 3 <= len(pool) <= 60:
+            films = pool
         counts = Counter(v for u in films if u in self.films for v in self.films[u].attrs[role])
         for person, n in sorted(counts.items(), key=lambda x: (-x[1], -self.credits(x[0]))):
             if n >= 2 and person not in p.people and person not in p.not_people and self.label(person):

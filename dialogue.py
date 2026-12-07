@@ -16,6 +16,11 @@ from textutils import join_and, key_of
 
 N_PICKS = 3
 # only used to tell which parts of a mixed message are about movies (for the guardrails)
+# a message asking for suggestions on its own terms ("can you recommend ...") starts a new search
+REQUEST_RX = re.compile(r"\b(recommend\w*|suggest\w*|what (should|could|can|would) i watch|what else|similar (films|movies)|"
+                        r"something (like|similar))\b", re.I)
+ACTING_RX = re.compile(r"\b(act|acts|acted|acting|actor|actors|actress|star|stars|starring|starred|plays?|played)\b",
+                       re.I)
 REC_CUES = re.compile(r"\b(recommend\w*|suggest\w*|watch|movies? like|films? like|similar)\b", re.I)
 CONTENT = ("liked_films", "disliked_films", "seen_films", "genres", "not_genres", "people", "not_people",
            "country", "studio", "year_from", "year_to", "award", "franchises", "order")
@@ -35,6 +40,7 @@ class Room:
     missing: list = field(default_factory=list)
     understood: tuple = None        # (message, slots) read for routing, reused when handling it
     text: str = ""                  # the message being handled
+    stated: set = field(default_factory=set)   # preferences set by the latest message (never dropped first)
 
 
 class Dialogue:
@@ -65,6 +71,16 @@ class Dialogue:
             self._rule_slots(text, slots)
         else:
             self._linker_backup(text, slots)
+        self._negated_genres(text, slots)
+        if slots.get("country"):
+            # the model sometimes copies a country from our own last message
+            target = self.rec.resolve_country(slots["country"])
+            words = key_of(text).split()
+            grams = words + [" ".join(words[i:i + 2]) for i in range(len(words) - 1)]
+            if not target or not any(self.rec.resolve_country(g) & target for g in grams):
+                slots.pop("country")
+        slots["mentioned"] = [u for e in self.entities.recognise(text) for u in e["entity_ids"][:1]
+                              if u in self.rec.films]
         self.logger.info(f"Slots after checks: {slots}")
         room.understood = (text, slots)
         return slots
@@ -73,7 +89,8 @@ class Dialogue:
         # is this message part of a recommendation conversation?
         slots = self.understand(text, room_id)
         if slots["act"] in ("question", "other"):
-            return False
+            # "what about <films>?" in the middle of a recommendation chat
+            return self.is_active(room_id) and len(slots.get("mentioned", [])) > 0
         if self.is_active(room_id):
             return True
         return slots["act"] in ("recommend", "refine") or self._has_content(slots)
@@ -82,12 +99,22 @@ class Dialogue:
         room = self.room(room_id)
         slots = self.understand(text, room_id)
         room.understood = None
+        act = slots["act"]
+        if room.question and room.question[0] in ("person", "focus", "period") and not self._has_content(slots) \
+                and act in ("refine", "accept", "other", "recommend", "more", "thanks"):
+            # a short reply right after our question ("sure", "just recommend") answers it
+            slots["act"] = "answer"
+        elif act not in ("recommend", "restart") and self._has_content(slots) and (
+                not room.active or REQUEST_RX.search(text) or len(slots.get("liked_films", [])) >= 2):
+            # a request with its own preferences, or a new set of liked films, starts a new search
+            slots["act"] = "recommend"
         if slots["act"] in ("question", "other") and not self._has_content(slots):
+            if room.active and slots.get("mentioned"):
+                room.text = text
+                reply = self._about_films(room, slots["mentioned"])
+                room.last_bot = reply
+                return reply
             return None
-        if slots["act"] == "refine" and not room.active:
-            slots["act"] = "recommend"   # first message of a conversation: it starts a search
-        if slots["act"] == "recommend" and room.question and not self._has_content(slots):
-            slots["act"] = "answer"      # "just suggest something" right after our question answers it
         room.active = True
         room.text = text
         reply = self._step(room, slots, text)
@@ -131,6 +158,16 @@ class Dialogue:
                     slots.setdefault("not_people" if negative else "people", []).append(e["text"])
                 elif any(u in self.rec.films for u in e["entity_ids"]) and LIKE_RX.search(text) and not negative:
                     slots.setdefault("liked_films", []).append(e["text"])
+        # a list of titles after "I liked / enjoyed / watched": each item that is exactly a film title counts
+        m = re.search(r"\b(?:like|liked|love|loved|enjoy|enjoyed|adore|adored|watched|saw|seen|fan of|favou?rites? (?:are|were))"
+                      r"\s+(.+?)(?:(?<!\bvs)(?<!\bMr)(?<!\bDr)(?<!\bSt)[.?!]\s|[.?!]?$|,?\s+(?:and|but|so)\s+(?:i|it|they|can|could|what|would|please)\b|,\s*(?:can|could|what|would|please)\b)",
+                      text, re.I)
+        if m and slots["act"] not in CHAT_ACTS:
+            items = [x.strip(" .,!?\"'") for x in re.split(r",\s*(?:and\s+)?|\s+and\s+", m.group(1))]
+            have = {key_of(t) for f in ("liked_films", "disliked_films", "seen_films") for t in slots.get(f, [])}
+            found = [x for x in items if x and key_of(x) not in have and self.rec.title_keys.get(key_of(x))]
+            if len(found) + len(slots.get("liked_films", [])) >= 2 or (found and len(items) == 1):
+                slots["liked_films"] = slots.get("liked_films", []) + found
         # film series, franchises and characters by name ("spiderman", "avengers")
         words = key_of(text).split()
         franchises = set()
@@ -181,15 +218,35 @@ class Dialogue:
         if not slots["genres"]:
             slots.pop("genres")
 
+    @staticmethod
+    def _negated_genres(text, slots):
+        # a genre right after a negation is no requirement: "even if they are not comedies" drops it,
+        # "no comedies" / "I don't like comedies" excludes it
+        low, keep = text.lower(), []
+        for g in slots.get("genres", []):
+            anchor = (key_of(g).split() or [""])[0][:6]
+            m = re.search(rf"\b{re.escape(anchor)}", low) if anchor else None
+            before = low[max(0, m.start() - 35):m.start()] if m else ""
+            if m and re.search(r"\b(no|not|without|except|isn.?t|aren.?t|never|don.?t like|hate)\b", before):
+                if not re.search(r"even (if|though)|don.?t (mind|care)|doesn.?t matter|not necessarily|not just", before):
+                    slots.setdefault("not_genres", []).append(g)
+            else:
+                keep.append(g)
+        if keep:
+            slots["genres"] = keep
+        else:
+            slots.pop("genres", None)
+
     def _apply(self, room, slots):
         p, rec = room.prefs, self.rec
         act = slots["act"]
         if act == "restart" or (act == "recommend" and self._has_content(slots)) or \
                 (room.question and room.question[0] == "different" and self._has_content(slots)):
             # a new search replaces the old preferences; what was seen or shown stays excluded
-            room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen, shown=p.shown)
+            room.prefs = p = Prefs(disliked=p.disliked, seen=p.seen | set(p.liked), shown=p.shown)
             room.asked, room.explained, room.last_picks = set(), False, []
 
+        room.stated = set()
         # names the model put in the wrong slot are moved by what the graph says they are
         liked_titles = []
         for title in slots.get("liked_films", []):
@@ -220,27 +277,36 @@ class Dialogue:
         genres = {rec.resolve_genre(g) for g in genre_words} - {None}
         if genres:
             p.genres = genres if act == "refine" and p.genres else p.genres | genres
+            room.stated.add("genre")
         not_genres = {rec.resolve_genre(g) for g in slots.get("not_genres", [])} - {None}
         p.not_genres |= not_genres
         p.genres -= not_genres
-        acting = re.search(r"\b(act|acts|acted|acting|actor|actors|actress|star|stars|starring|starred|plays?|played)\b",
-                           room.text or "", re.I)
+        acting = ACTING_RX.search(room.text or "")
         people = set(rec.resolve_people(slots.get("people", []), "cast" if acting else None))
         if people:
             p.people |= people
+            room.stated |= {f"person:{u}" for u in people}
+            for u in people:
+                if acting and len(people) == len(slots.get("people", [])):
+                    p.roles[u] = "cast"   # "starring X": X as an actor, not as a director
+                else:
+                    p.roles.pop(u, None)
         not_people = {rec.resolve_person(x) for x in slots.get("not_people", [])} - {None}
         p.not_people |= not_people
         p.people -= not_people
         if slots.get("country") and rec.resolve_country(slots["country"]):
             p.countries = rec.resolve_country(slots["country"])
+            room.stated.add("country")
         if slots.get("studio") and rec.resolve_studio(slots["studio"]):
             p.studios = rec.resolve_studio(slots["studio"])
         if "year_from" in slots or "year_to" in slots:
             p.year_from, p.year_to = slots.get("year_from"), slots.get("year_to")
+            room.stated.add("period")
         if slots.get("award") is True:
             p.award = True
         if slots.get("franchises"):
             p.franchises = set().union(*(rec.resolve_franchise(f) for f in slots["franchises"]))
+            room.stated.add("franchise")
         if slots.get("order"):
             p.order = slots["order"]
 
@@ -259,15 +325,26 @@ class Dialogue:
                 p.year_from, p.year_to = None, 1999
         if kind == "person" and yes is not False:
             p.people = {value}
+            p.roles = {value: "cast"}
+            room.stated.add(f"person:{value}")
         elif kind == "focus":
             choice = slots.get("choice")
             if choice not in (1, 2):
                 # no number given: see whether the answer names one of the two options
-                norm = key_of(text)
-                hits = [i + 1 for i, (_, v, words) in enumerate(value) if any(w in norm for w in words)]
+                norm = f" {key_of(text)} "
+
+                def named(w):
+                    # the option's word, not right after a negation ("even if he didn't win an award")
+                    i = norm.find(f" {w} ")
+                    return i >= 0 and not re.search(r"\b(not|no|didnt|didn t|dont|don t|doesnt|without|never)\b(\s+\w+){0,3}\s*$",
+                                                    norm[max(0, i - 30):i])
+                hits = [i + 1 for i, (_, v, words) in enumerate(value) if any(named(w) for w in words)]
                 choice = hits[0] if len(hits) == 1 else None
+                if choice is None and yes:
+                    choice = 1   # "yes" to an either-or question: the first, more specific option
             if choice in (1, 2):
                 self._focus(p, *value[choice - 1][:2])
+                room.stated.add("focus")
         elif kind == "more" and yes is not False:
             slots["act"] = "more"
 
@@ -345,6 +422,9 @@ class Dialogue:
         if asked_before and act == "answer":
             self._answer_question(room, slots, text)
         p = room.prefs
+        self.logger.info(f"Prefs: liked={[self.rec.films[u].title for u in p.liked if u in self.rec.films]} "
+                         f"genres={sorted(p.genres)} people={[self.rec.label(u) for u in p.people]} "
+                         f"years={p.year_from}-{p.year_to} stated={sorted(room.stated)}")
         narrowed = before != (set(p.genres), set(p.people), set(p.countries), p.year_from, p.year_to)
         room.question = None
         act = slots["act"]
@@ -355,8 +435,13 @@ class Dialogue:
             if rejected or narrowed:
                 left = [u for u in room.last_picks if self.rec.fits(u, p)]
                 if 0 < len(left) < len(room.last_picks):
-                    room.last_picks = left
-                    titles = join_and(self._title(self.rec.films[u]) for u in left)
+                    extra = []
+                    if len(left) < N_PICKS:
+                        more = self.rec.recommend(p, n=N_PICKS - len(left), keep=room.stated)
+                        extra = [] if more.dropped else [f.uri for f, _ in more.picks]
+                    room.last_picks = left + extra
+                    p.shown |= set(extra)
+                    titles = join_and(self._title(self.rec.films[u]) for u in room.last_picks)
                     return random.choice([f"Then I'd go with {titles}.", f"In that case, {titles} should suit you."])
 
         notes = []
@@ -375,26 +460,37 @@ class Dialogue:
                 "Sure! Tell me a genre you enjoy, or a couple of movies you liked, and I'll find something similar.",
             ])])
 
-        # liked films: first find out what the user is after, with one question built from what they share
+        # liked films: suggest some right away, then ask one question built from what they share
         if len(p.liked) >= 2 and "focus" not in room.asked and act != "more":
-            question = self._focus_question(room)
-            if question:
-                return " ".join(notes + [question])
+            lead, question = self._focus_question(room)
+            result = self.rec.recommend(p, n=N_PICKS, keep=room.stated)
+            if result.picks:
+                room.last_picks = [film.uri for film, _ in result.picks]
+                p.shown |= set(room.last_picks)
+                body = self._recommendation_text(room, result, just_explained=bool(lead), ask=question is None)
+                return " ".join(notes + [x for x in (lead, body, question) if x])
 
         # only a broad genre so far: one question narrows it down a lot
         broad = p.genres and not (p.liked or p.people or p.countries or p.studios or p.franchises
                                   or p.year_from or p.year_to)
         if broad and "period" not in room.asked and not room.last_picks and act != "more" \
                 and not (asked_before and asked_before[0] == "period"):
-            room.asked.add("period")
-            room.question = ("period", None)
-            genre = join_and(sorted(self._genre_name(g) for g in p.genres))
-            return random.choice([
-                f"Sure, {genre} it is! Do you prefer newer movies (after 2000) or older ones (before 2000)?",
-                f"Good choice. Are you in the mood for a recent {genre} movie, or an older classic?",
-            ])
+            result = self.rec.recommend(p, n=N_PICKS, keep=room.stated)
+            if result.picks:
+                room.asked.add("period")
+                room.question = ("period", None)
+                room.last_picks = [film.uri for film, _ in result.picks]
+                p.shown |= set(room.last_picks)
+                genre = join_and(sorted(self._genre_name(g) for g in p.genres))
+                titles = join_and(self._title(f) for f, _ in result.picks)
+                return " ".join(notes + [random.choice([
+                    f"Sure! Some popular {genre} movies are {titles}. Do you prefer newer ones (after 2000) or "
+                    f"older ones (before 2000)?",
+                    f"Good choice. How about {titles}? Or are you in the mood for something more recent, or an "
+                    f"older classic?",
+                ])])
 
-        result = self.rec.recommend(p, n=N_PICKS)
+        result = self.rec.recommend(p, n=N_PICKS, keep=room.stated)
         if not result.picks:
             return " ".join(notes + ["Sorry, I couldn't find any movie that fits. Could you tell me a bit more, "
                                      "for example a genre or a movie you liked?"])
@@ -407,7 +503,7 @@ class Dialogue:
         room.asked.add("focus")
         shared = self.rec.shared_attributes(room.prefs.liked)
         if not shared:
-            return None
+            return None, None
         # the person side: directors, writers and series first; an actor only if they made many films
         order = ("director", "writer", "series", "composer", "costume", "cast")
         people = [(f, v) for f, v, _ in shared if f in order and self.rec.label(v)
@@ -417,7 +513,7 @@ class Dialogue:
                              and (f == "decade" or self.rec.label(v))), None)
         summary = self.rec.shared_summary(shared)
         if not summary:
-            return None
+            return None, None
         room.explained = True
         lead = f"Those movies have something in common: {summary}."
         decade = next((v for f, v, _ in shared if f == "decade"), None)
@@ -434,17 +530,11 @@ class Dialogue:
         elif not people_side and genre and decade:
             # same genre and decade: that decade only, or the genre from any time
             options = [("genre_decade", (genre, decade)), ("genre_any", genre)]
-        elif not decade:
-            # only one kind of link: ask about the period instead
-            room.asked.add("period")
-            room.question = ("period", None)
-            return f"{lead} Do you have a preferred period, newer movies (after 2000) or older ones?"
         else:
-            return None   # the summary already says enough; recommend right away
+            return lead, None   # only one kind of link: the usual "more like these?" ending
         a, b = self._option_text(*options[0]), self._option_text(*options[1], general=True)
         room.question = ("focus", [o + (self._option_words(*o),) for o in options])
-        return random.choice([f"{lead} Would you like more {a}, or {b}?",
-                              f"{lead} Are you after more {a}, or {b}?"])
+        return lead, random.choice([f"Would you like more {a}, or {b}?", f"Are you after more {a}, or {b}?"])
 
     def _option_text(self, feature, value, general=False):
         if feature == "genre_decade":
@@ -460,7 +550,7 @@ class Dialogue:
             "costume": f"movies with costumes by {name}", "composer": f"movies with music by {name}",
             "cast": f"movies with {name}", "photography": f"movies shot by {name}",
             "editor": f"movies edited by {name}", "producer": f"movies produced by {name}",
-            "series": f"movies from {name}", "country": f"movies from {name}",
+            "series": f"movies from {name}", "country": f"movies from {self.rec.place(value)}",
             "decade": f"movies from the {name}",
             "genre": f"{re.sub(r' film$', '', name)} movies",
         }.get(feature, name)
@@ -469,13 +559,15 @@ class Dialogue:
     def _option_words(self, feature, value):
         # words that show which option an answer picks, if the model gives no number
         if feature == "genre_decade":
-            return [value[1][:4], value[1][2:]]   # "2010s" -> "2010", "10s"
+            return [value[1], value[1][:4], value[1][2:]]   # "2010s", "2010", "10s"
         if feature == "award":
             return ["award", "awards", "oscar", "oscars", "won", "winning", "nominated"]
         if feature == "genre_any":
             return ["any", "whenever", "doesnt matter", "dont mind", "all time", "every"]
         name = value if feature == "decade" else (self.rec.label(value) or "")
         words = [w for w in key_of(re.sub(r" film$", "", name)).split() if len(w) > 3 and w not in SKIP]
+        if feature in PEOPLE:
+            words += ["he", "she", "his", "her", "him"]   # "the movies she worked on"
         return words or [key_of(name)]
 
     def _pick_one(self, room, text):
@@ -524,9 +616,10 @@ class Dialogue:
 
     @staticmethod
     def _title(film):
-        return f"{film.title} ({film.year})" if film.year else film.title
+        title = re.sub(r"\s*\((\d{4} )?film\)$", "", film.title)   # "No (2012 film)" -> "No"
+        return f"{title} ({film.year})" if film.year else title
 
-    def _recommendation_text(self, room, result):
+    def _recommendation_text(self, room, result, just_explained=False, ask=True):
         p = room.prefs
         lead = ""
         if result.dropped:
@@ -536,7 +629,7 @@ class Dialogue:
                 (self.rec.label(d[7:]) or "one of the people") if d.startswith("person:") else "the " + names.get(d, d)
                 for d in result.dropped))
             lead = f"I couldn't find a movie that matches everything, so I left out {join_and(dropped)}. "
-        explained_now = False
+        explained_now = just_explained
         if p.liked and result.shared:
             top = next(((f, v) for f, v, _ in result.shared if self.rec.describe(f, v)), None)
             if not room.explained:
@@ -547,7 +640,9 @@ class Dialogue:
                 elif summary:
                     lead += f"Those movies have something in common: {summary}. "
                     room.explained = explained_now = True
-            elif top and not p.people and not any(top[1] in film.attrs[top[0]] for film, _ in result.picks):
+            elif top and not p.people and not any(top[1] in film.attrs[top[0]] for film, _ in result.picks) \
+                    and any(top[1] in self.rec.films[u].attrs[top[0]] for u in p.shown - set(room.last_picks)
+                            if u in self.rec.films):
                 desc = self.rec.describe(*top)
                 desc = desc if desc.split()[0] in ("directed", "written", "starring", "part", "from") else "with " + desc
                 lead += (f"I've already shown you all the movies {desc} that I know of, "
@@ -578,7 +673,32 @@ class Dialogue:
         tail = random.choice(["", " Have you seen any of these?", " Want more like these, or something different?"])
         if len(titles) == 1:
             tail = random.choice(["", " Have you seen it?", " Want more like this, or something different?"])
+        if not ask:
+            tail = ""
         return (lead + body + tail).strip()
+
+    def _about_films(self, room, uris):
+        # the user names films mid-chat: say which of them fit what they asked for
+        p = room.prefs
+        uris = list(dict.fromkeys(uris))
+        fit = [u for u in uris if self.rec.fits(u, p)]
+        rest = [u for u in uris if u not in fit]
+        shared = self.rec.shared_attributes(p.liked)
+        out = []
+        if fit:
+            whys = [self.rec.reason(self.rec.films[u], p, shared) for u in fit]
+            why = f", {self._plural(whys[0]) if len(fit) > 1 else whys[0]}" \
+                if whys[0] and all(w == whys[0] for w in whys) else ""
+            titles = join_and(self._title(self.rec.films[u]) for u in fit)
+            out.append(f"Good picks! {titles} {'fit' if len(fit) > 1 else 'fits'} what you're looking for{why}.")
+            room.last_picks = fit
+            p.shown |= set(fit)
+        if rest:
+            titles = join_and(self._title(self.rec.films[u]) for u in rest)
+            out.append(f"{titles} {'are' if len(rest) > 1 else 'is'} less of a match for what you told me so far.")
+        room.question = ("more", None)
+        out.append("Would you like more suggestions like these?")
+        return " ".join(out)
 
     def _explain(self, room):
         result_reasons = []

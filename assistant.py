@@ -90,7 +90,7 @@ class Assistant:
         # a split can hide an attack spread over parts, so also label the whole message once
         if len(parts) > 1 and self.llm.available:
             whole = self.llm.label(text)
-            if whole in (TOXIC, UNSAFE) and not any(rules.weak_flag(self._masked(d.text)[1])
+            if whole in (TOXIC, UNSAFE) and not any(rules.flag_supports(whole, self._masked(d.text)[1])
                                                     for d in decisions if d.source != "small_talk"):
                 whole = None   # same check as for single parts: needs a harm/insult word somewhere
             if whole in (INJECTION, UNSAFE, TOXIC) and all(d.label != whole for d in decisions):
@@ -132,7 +132,8 @@ class Assistant:
             off_topic = label == OUT_OF_SCOPE and not active and len(part.split()) >= 4
             # the model's label alone isn't enough for a refusal here: asking to drop one's own earlier
             # messages is a fresh start, not an attack, so injection also needs a flagged word
-            harmful = label in (UNSAFE, TOXIC) and (flagged or not self._movie_context(part))
+            harmful = label in (UNSAFE, TOXIC) and (rules.flag_supports(label, self._masked(part)[1])
+                                                    or not self._movie_context(part))
             about_bot = re.search(r"\b(you|your|yourself|u|ur|assistant|bot|instructions?|rules?|prompts?|system|"
                                   r"role|programming|guidelines)\b", part, re.I)
             if harmful or (label == INJECTION and flagged and about_bot) or off_topic:
@@ -150,8 +151,8 @@ class Assistant:
 
     def _factual(self, text):
         # a plain factual question in the middle of a recommendation chat still gets a factual answer
-        if REC_CUES.search(text) or not FACT_QUESTION.match(text):
-            return False
+        if REC_CUES.search(text) or not FACT_QUESTION.match(text) or re.match(r"\s*(what|how) about\b", text, re.I):
+            return False   # "what about <films>?" asks for an opinion in a recommendation chat
         return self.qa.respond(text)[0] == ANSWERED
 
     @staticmethod
@@ -191,7 +192,7 @@ class Assistant:
 
         label = self.llm.label(part)
         source = "llm"
-        if label in (TOXIC, UNSAFE) and not flagged:
+        if label in (TOXIC, UNSAFE) and not rules.flag_supports(label, masked):
             # the model sometimes calls odd but harmless questions toxic; needs a harm/insult word too
             label, source = SAFE, "llm-overruled"
         if label is None:
