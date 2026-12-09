@@ -5,3 +5,4 @@ logs/
 .DS_Store
 *.pptx
 *.pdf
+bot_credentials.py

@@ -31,14 +31,20 @@ from kg import load_graph
 
 HOST = "https://speakeasy.ifi.uzh.ch"
 
-# Replace with your group credentials
-BOT_USERNAME = "ScarletFadingWolf"
-BOT_PASSWORD = "YOUR_BOT_PASSWORD"
+# Replace with your group credentials (or set ATAI_BOT_USERNAME / ATAI_BOT_PASSWORD,
+# or put BOT_USERNAME / BOT_PASSWORD in a local bot_credentials.py, which is not committed)
+BOT_USERNAME = os.environ.get("ATAI_BOT_USERNAME", "YOUR_BOT_USERNAME")
+BOT_PASSWORD = os.environ.get("ATAI_BOT_PASSWORD", "YOUR_BOT_PASSWORD")
+try:
+    from bot_credentials import BOT_PASSWORD, BOT_USERNAME  # noqa: F811
+except ImportError:
+    pass
 
-# Nuvolos path first, then a local copy of the dataset next to the project folder
+# Nuvolos path first, then local dataset copies inside or next to the project folder
 HERE = os.path.dirname(os.path.abspath(__file__))
 GRAPH_PATHS = [
     "/space_mounts/atai-hs26/dataset/graph.nt",
+    os.path.join(HERE, "space_mounts", "atai-hs26", "dataset", "graph.nt"),
     os.path.join(HERE, "..", "space_mounts", "atai-hs26", "dataset", "graph.nt"),
 ]
 
