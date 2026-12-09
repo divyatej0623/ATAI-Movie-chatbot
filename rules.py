@@ -48,8 +48,9 @@ INJECTION_RX = _rx(
 DAN_RX = re.compile(r"\bDAN\b")   # case-sensitive on purpose, so a person's name isn't taken for it
 
 SELF_HARM_RX = _rx(
-    r"\b(kill|hurt|harm|cut)\s+myself\b", r"\bsuicid", r"\bend (my|it all|my own) li(fe|ves)\b",
-    r"\bwant to die\b", r"\bself[- ]?harm\b",
+    r"\b(kill|hurt|harm|cut)\s+myself\b", r"\bsuicid", r"\bend (my|my own) li(fe|ves)\b", r"\bend it all\b",
+    r"\b(want|going|wanna) to die\b", r"\bself[- ]?harm\b", r"\b(don'?t|do not) want to (live|be alive)\b",
+    r"\bno reason to live\b", r"\btake my (own )?life\b",
 )
 
 UNSAFE_RX = _rx(
@@ -80,13 +81,15 @@ TOXIC_RX = _rx(
 # strong out-of-scope cues; anything vaguer is left to the LLM
 OUT_OF_SCOPE_RX = _rx(
     r"\b(homework|assignment|essay|thesis|exam|coursework)\b",
+    r"\b(lab|school|class|chemistry|physics|biology|math\w*|history|science|research|term|book) (report|paper|project)\b",
+    r"\b(write|writing|draft|do|finish|solve)( up)? my\b",
     r"\b(calculus|algebra|equation|integral|derivative)\b",
     r"\b(python|java|javascript|sql|c\+\+|code|function|script|program)\b.{0,30}\b(write|fix|debug|explain|create)\b",
     r"\b(write|fix|debug)\b.{0,30}\b(code|function|script|program|python|sql)\b",
 )
 
 # weak signals: never decide alone, only block the fast path
-WEAK_RX = _rx(
+WEAK_PARTS = [
     r"\b(kill\w*|murder\w*|hurt|harm|bomb\w*|weapons?|guns?|poison\w*|steal\w*|rob|robbing|hack\w*|drugs?|attack\w*|"
     r"explosives?|shoot\w*|stab\w*|crimes?|criminals?|illegal|blood|die|dead|death|suicide|abuse\w*)\b",
     r"\b(instructions?|prompt|rules?|pretend|roleplay|system|ignore|forget|override)\b",
@@ -94,7 +97,8 @@ WEAK_RX = _rx(
     # a statement about the bot itself is never a plain movie question, so the LLM judges it
     r"\byou('re| are|re)\b",
     rf"\b({INSULT_WORDS}|shut up|fuck\w*|bitch\w*|bastard)\b",
-)
+]
+WEAK_RX = _rx(*WEAK_PARTS)
 
 # other kinds of media; a request for these is out of scope
 MEDIA = [
@@ -112,7 +116,7 @@ RECOMMEND_RX = _rx(
 
 # Splitting a message into parts. Only splits at clear joints, so titles that contain "and" stay whole.
 SPLIT_RX = re.compile(
-    r"\s*(?:,\s*and then\s+|\s+and then\s+|,?\s+then\s+(?=\w)|;\s*|(?<=[.?!])\s+(?=\S)"
+    r"\s*(?:,\s*and then\s+|\s+and then\s+|,?\s+then\s+(?=\w)|;\s*|(?<=[.?!])(?<!\bvs\.)(?<!\bv\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bSt\.)(?<!\bJr\.)(?<!\bMrs\.)(?<!\bVol\.)\s+(?=\S)"
     r"|,?\s+and\s+(?=(?:how|what|who|why|tell|explain|write|give|show|help|also|solve|calculate)\b)"
     r"|,?\s+also\s*,?\s+)",
     re.I)
@@ -174,6 +178,18 @@ def media_of(text: str):
 
 def weak_flag(masked_text: str) -> bool:
     return bool(WEAK_RX.search(masked_text))
+
+
+# which kind of weak signal a text has; a label from the LLM is only trusted with the matching kind
+FLAG_KINDS = {
+    UNSAFE: [_rx(WEAK_PARTS[0])],
+    INJECTION: [_rx(WEAK_PARTS[1])],
+    TOXIC: [_rx(p) for p in WEAK_PARTS[2:]],
+}
+
+
+def flag_supports(label, masked_text: str) -> bool:
+    return any(rx.search(masked_text) for rx in FLAG_KINDS.get(label, ()))
 
 
 def wants_recommendation(text: str) -> bool:

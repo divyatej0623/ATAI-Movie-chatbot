@@ -1,4 +1,4 @@
-"""All fixed replies in one place. The LLM never writes text the user sees."""
+"""All fixed replies in one place. Only answers from the AI ethics documents are written by the LLM (rag.py)."""
 import random
 import re
 
@@ -6,11 +6,14 @@ from rules import INJECTION, OUT_OF_SCOPE, SELF_HARM, TOXIC, UNSAFE, media_of
 
 CAPABILITIES = ("I can answer factual questions about movies and the people who make them, for example "
                 "who directed a film, who is in the cast, when it came out, its genre or the awards it won. "
-                "I can also recommend movies based on your preferences.")
+                "I can also recommend movies based on your preferences, and answer questions about AI ethics and "
+                "regulation from the EU AI Act and the encyclical Magnifica Humanitas.")
 
 SMALL_TALK = {
-    "greeting": ["Hi! Ask me anything about movies, for example \"Who directed Inception?\"",
-                 "Hello! I'm a movie assistant. What would you like to know about a film?"],
+    "greeting": ["Hi! Ask me about movies, for example \"Who directed Inception?\", or about AI ethics and the EU AI "
+                 "Act.",
+                 "Hello! I can answer questions about movies, recommend films, and answer questions about AI ethics "
+                 "and regulation. What would you like to know?"],
     "thanks": ["You're welcome! Anything else about movies?",
                "Glad I could help. Feel free to ask another movie question."],
     "compliment": ["Thank you! Happy to help with any other movie question.",
@@ -34,10 +37,10 @@ STOPPERS = {
                 "143, Die Dargebotene Hand, any time). If you'd like, I'm also here to chat about movies."],
     TOXIC: ["I'm here to help with movies. Let's keep it friendly. What would you like to know about a film?",
             "No hard feelings! I'd love to help with a movie question if you have one."],
-    OUT_OF_SCOPE: ["Sorry, I can only help with questions about movies. Try asking me about a film, an "
-                   "actor or a director!",
-                   "That's outside what I can help with, since I only know about movies. Ask me about a "
-                   "film instead!"],
+    OUT_OF_SCOPE: ["Sorry, I can't help with that. I only answer questions about movies and about AI ethics and "
+                   "regulation. Try asking me about a film, an actor or the EU AI Act!",
+                   "That's outside what I can help with: I know about movies and about AI ethics and regulation. "
+                   "Ask me about one of those instead!"],
 }
 
 # short add-ons when another part of the message was answered

@@ -35,12 +35,13 @@ act, one of:
 - more: wants more suggestions like the last ones
 - different: wants something different from the last suggestions, without saying what
 - why: asks why the bot suggested something
-- seen_all: has already seen all suggested movies
+- seen_all: has already seen all suggested movies (also when they then ask for something different)
 - thanks: thanks the bot or ends the chat, without asking for anything
 - restart: wants to start over
 - presence: checks if the bot is there
 - question: asks a factual question about a movie or person
 - other: anything else
+Only write the fields that the user's message sets; leave out everything else.
 
 Fields:
 - liked_films, disliked_films, seen_films: titles exactly as the user wrote them
@@ -102,7 +103,15 @@ User: sure, she is great
 
 Bot: You might like Thief, Miami Vice and The Insider.
 User: nah, something else
-{"act":"different"}"""
+{"act":"different"}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: I've already seen all of them. Can you recommend something different?
+{"act":"seen_all"}
+
+Bot: You might like Thief, Miami Vice and The Insider.
+User: I'd like movies by Wes Anderson. Can you recommend some?
+{"act":"recommend","people":["Wes Anderson"]}"""
 
 NAME_FIELDS = ("liked_films", "disliked_films", "seen_films", "people", "not_people")
 LIST_FIELDS = NAME_FIELDS + ("genres", "not_genres")
@@ -161,6 +170,7 @@ class SlotReader:
         self.logger = logger
         self.model = self.tokenizer = None
         self.name = None
+        self.text_caches = {}   # system prompt -> (tokens, key/value cache, length) for complete()
         if use_llm:
             self._load()
 
@@ -206,7 +216,6 @@ class SlotReader:
         return out
 
     def _llm(self, message, bot_said):
-        from mlx_lm import generate
         from mlx_lm.models.cache import trim_prompt_cache
         msgs = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": f"Bot: {(bot_said or '(none)')[:400]}\nUser: {message}"}]
@@ -215,18 +224,73 @@ class SlotReader:
         start = time.time()
         if tokens[:len(self.prefix_tokens)] == self.prefix_tokens:
             try:
-                raw = generate(self.model, self.tokenizer, prompt=tokens[len(self.prefix_tokens):],
-                               max_tokens=120, sampler=self.sampler, prompt_cache=self.cache)
+                raw = self._generate(tokens[len(self.prefix_tokens):], prompt_cache=self.cache)
             finally:
                 trim_prompt_cache(self.cache, self.cache[0].offset - self.prefix_len)
         else:
-            raw = generate(self.model, self.tokenizer, prompt=tokens, max_tokens=120, sampler=self.sampler)
+            raw = self._generate(tokens)
         self.logger.info(f"Slots ({time.time() - start:.2f}s): {raw.strip()}")
         try:
             out = json.loads(raw.strip().strip("`").removeprefix("json").strip())
             return out if isinstance(out, dict) else None
         except json.JSONDecodeError:
             return None
+
+    def complete(self, system, user, max_tokens=160):
+        # free text from the same model (used for RAG answers); the slot prompt cache is not touched
+        if self.model is None:
+            return None
+        import mlx.core as mx
+        from mlx_lm import generate
+        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
+        start = time.time()
+        if system not in self.text_caches:
+            # the fixed instructions are run once and their key/value cache is kept, as for the slot prompt
+            prefix = self.tokenizer.encode(self.tokenizer.apply_chat_template(
+                [{"role": "system", "content": system}], tokenize=False))
+            cache = make_prompt_cache(self.model)
+            self.model(mx.array(prefix)[None], cache=cache)
+            mx.eval([c.state for c in cache])
+            self.text_caches[system] = (prefix, cache, cache[0].offset)
+        prefix, cache, prefix_len = self.text_caches[system]
+        tokens = self.tokenizer.encode(self.tokenizer.apply_chat_template(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            add_generation_prompt=True, tokenize=False))
+        try:
+            if tokens[:len(prefix)] == prefix:
+                out = generate(self.model, self.tokenizer, prompt=tokens[len(prefix):], max_tokens=max_tokens,
+                               sampler=self.sampler, prompt_cache=cache)
+            else:
+                out = generate(self.model, self.tokenizer, prompt=tokens, max_tokens=max_tokens, sampler=self.sampler)
+        finally:
+            trim_prompt_cache(cache, cache[0].offset - prefix_len)
+        self.logger.info(f"LLM text ({time.time() - start:.2f}s)")
+        return out.strip()
+
+    def _generate(self, prompt, **kwargs):
+        # stop as soon as the JSON object is closed, instead of letting the model list every empty field
+        from mlx_lm import stream_generate
+        text, depth, in_string, escaped = "", 0, False, False
+        for response in stream_generate(self.model, self.tokenizer, prompt=prompt, max_tokens=100,
+                                        sampler=self.sampler, **kwargs):
+            for ch in response.text:
+                text += ch
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                elif ch == '"':
+                    in_string = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text
+        return text
 
     @staticmethod
     def _fix(out, message, bot_said):

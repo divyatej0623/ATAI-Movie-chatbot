@@ -1,0 +1,11 @@
+# Python 3.12+ on an Apple silicon Mac (MLX); speakeasypy comes from the course
+rdflib
+rapidfuzz
+torch
+transformers
+mlx
+mlx-lm
+sentence-transformers
+rank_bm25
+beautifulsoup4   # rag_build.py only
+pypdf            # rag_build.py only
